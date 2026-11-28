@@ -65,22 +65,27 @@ import {
   verifyPaymentReceiptSignature,
 } from '../receipts.js';
 import {
-  SlipReplayGuard,
+  createInMemoryPaymentReplayStore,
+} from '../replayStore.js';
+import {
   X_CRYPTOSLIP_ACCEPT_HEADER,
   X_CRYPTOSLIP_ERROR_HEADER,
   X_PAYMENT_RECEIPT_HEADER,
   X_PAYMENT_REFUND_AMOUNT_HEADER,
   X_PAYMENT_REFUND_SLIP_HEADER,
-  X_PAYMENT_TX_HEADER,
+  X_PAYMENT_REFUND_SLIP_ID_HEADER,
+  X_PAYMENT_REFUND_STATUS_HEADER,
   X_SLIP_HEADER,
   attachRefundSlipHeader,
   decodeReceiptHeaderValue,
+  signPaymentProof,
   verifyPartnerWebhookSignature,
   withCryptoSlip,
   type PartnerWebhookEventType,
   type PartnerWebhookPayload,
   type TollboothPublicClient,
 } from '../middleware.js';
+import { signRearrangePermit } from '../permits.js';
 import * as sdkIndex from '../index.js';
 
 // Runtime-derived deterministic test keys (zero hardcoded 64-hex literals in repo!)
@@ -498,10 +503,14 @@ describe('@cryptoslip/sdk — voice.ts ($1.00+ Floor, 32 KB AES-256-GCM Padding,
   });
 });
 
+// Checks against live Base are opt-in: they need the network, so they are not part of `npm test`.
+// Run them with `npm run test:live` (vitest.live.config.ts sets SDK_LIVE_TESTS and selects the "[live]" titles).
+const liveIt = process.env.SDK_LIVE_TESTS === '1' ? it : it.skip;
+
 describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch Verification & Green-Zone HTML)', () => {
   const sampleTxHash = keccak256(stringToHex('sample-settled-slip-tx-1'));
 
-  it('5. Signs PaymentReceiptBundleV1 (viem & ethers v6 parity), verifies 1-RPC-batch logs, blocks asset spoofing & passes Live Base RPC check', async () => {
+  it('5. Signs PaymentReceiptBundleV1 (viem & ethers v6 parity), verifies 1-RPC-batch logs & blocks asset spoofing', async () => {
     const gross = grossUpForExactNet(20_000_000n); // 20.00 USDC net -> 20,100,503 gross
     const fee = computeProtocolFeeCeiling(gross);
     const net = deductProtocolFeeCeiling(gross);
@@ -589,8 +598,23 @@ describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch 
     const getBlockSpy = vi.fn(async () => ({ timestamp: 1_795_200_000n }));
 
     const mockPublicClient: ReceiptVerificationClientAlias = {
+      getChainId: async () => 8453,
       getTransactionReceipt: getReceiptSpy,
       getBlock: getBlockSpy,
+      readContract: async ({ functionName }) => {
+        if (functionName === 'slips') {
+          return [
+            USDC_BASE_ADDRESS,
+            gross + 4_899_497n,
+            1_795_100_000n,
+            NO_TAKE_BACK_LOCK,
+            creatorAccount.address,
+            claimAccount.address,
+            SlipStatus.SPLIT,
+          ] as const;
+        }
+        return 0n;
+      },
     };
 
     const checkOk = await verifyPaymentReceiptOnChain(mockPublicClient, signedViem, {
@@ -601,6 +625,8 @@ describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch 
       requireIssuerSignature: true,
     });
     expect(checkOk.valid).toBe(true);
+    expect(checkOk.isPayment).toBe(true);
+    expect(checkOk.paymentKey).toBe(`cs1:8453:${sampleTxHash.toLowerCase()}:e1`);
     expect(checkOk.issuerVerified).toBe(true);
     expect(checkOk.verifiedNetAmount).toBe(20_000_000n);
     expect(getReceiptSpy).toHaveBeenCalledTimes(1);
@@ -608,20 +634,28 @@ describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch 
 
     // Cross-asset spoofing defense: if Transfer log came from a fake token instead of canonical USDC, reject!
     const spoofedClient: ReceiptVerificationClientAlias = {
+      getChainId: async () => 8453,
       getTransactionReceipt: async () => ({
         status: 'success',
         blockNumber: 38_500_123n,
+        transactionHash: sampleTxHash,
         logs: [
           { address: altCreatorAccount.address, topics: transferTopics, data: transferData },
           { address: CANONICAL_VAULT_V33_ADDRESS, topics: splitTopics, data: splitData },
         ],
       }),
       getBlock: async () => ({ timestamp: 1_795_200_000n }),
+      readContract: mockPublicClient.readContract,
     };
-    const spoofedRes = await verifyPaymentReceiptOnChain(spoofedClient, signedViem);
+    const spoofedRes = await verifyPaymentReceiptOnChain(spoofedClient, signedViem, {
+      expectedRecipient: merchantAccount.address,
+      expectedAsset: 'USDC',
+    });
     expect(spoofedRes.valid).toBe(false);
-    expect(spoofedRes.reason).toContain('Transfer log');
+    expect(spoofedRes.code).toBe('TRANSFER_MISSING');
+  });
 
+  liveIt('[live] 5b. the v33 Vault contract code exists on Base (read-only getCode)', async () => {
     // Live read-only Base Mainnet (8453) RPC check confirming v33 Vault contract code exists on Base
     const liveBaseClient = createPublicClient({
       chain: base,
@@ -658,9 +692,24 @@ describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch 
     const html = renderPrintableReceiptHtml(receipt);
     expect(html).toContain('Payment Receipt');
     expect(html).toContain('Non-custodial settlement on Base');
+    expect(html).toContain('Not checked on chain');
+    expect(html).toContain('Stated amount');
     expect(html).toContain('20.00 USDC');
     expect(html).not.toContain('<script>alert(1)</script>');
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+
+    const verifiedHtml = renderPrintableReceiptHtml(receipt, {
+      valid: true,
+      isPayment: true,
+      paymentKey: `cs1:8453:${sampleTxHash.toLowerCase()}:e0`,
+      txHash: sampleTxHash.toLowerCase() as `0x${string}`,
+      recipient: merchantAccount.address,
+      asset: 'USDC',
+      blockNumber: 38_600_000,
+      verifiedNetAmount: 20_000_000n,
+    });
+    expect(verifiedHtml).toContain('Confirmed');
+    expect(verifiedHtml).toContain('Net settled');
 
     // Zero external network requests in printable HTML
     expect(html).not.toMatch(/\b(?:src|href)=["']https?:\/\//i);
@@ -712,22 +761,60 @@ describe('@cryptoslip/sdk — receipts.ts (Signed Proof-of-Payment, 1-RPC-Batch 
 type ReceiptVerificationClientAlias = Parameters<typeof verifyPaymentReceiptOnChain>[0];
 
 describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 Race Lock, V-05 Combine Guard & Refund Header)', () => {
-  it('7. Issues HTTP 402 challenge, settles Watch-Only slip, blocks concurrent slipId race (409), supports Hono/Express & attaches X-Payment-Refund-Slip', async () => {
+  it('7. Issues HTTP 402 challenge, confirms Watch-Only settlement on-chain, blocks concurrent slipId race (409), supports Hono/Express & attaches verified refund headers', async () => {
     const requiredNet = 1_000_000n; // 1.00 USDC net
     const requiredGross = grossUpForExactNet(requiredNet); // 1,005,026 USDC gross
     expect(requiredGross).toBe(1_005_026n);
 
     // Paid slip carries $1.50 USDC gross (1_500_000n) -> net = 1_492_500n (leaves ~0.4925 USDC overcharge!)
     const overpaidSlipGross = 1_500_000n;
-    const settledTxHash = keccak256(stringToHex('middleware-settled-tx-1'));
+    const overpaidSlipNet = deductProtocolFeeCeiling(overpaidSlipGross);
+    const refundClaimAccount = privateKeyToAccount(TEST_KEY_REFUND_CLAIM);
+    const settledTxHash900 = keccak256(stringToHex('middleware-settled-tx-900'));
+    const settledTxHash904 = keccak256(stringToHex('middleware-settled-tx-904'));
+    const settledSlipIds = new Set<bigint>();
+
+    const makeCashedLogs = (slipId: bigint, net: bigint) => {
+      const cashTopics = encodeEventTopics({
+        abi: CRYPTO_SLIP_VAULT_V32_ABI,
+        eventName: 'SlipCashed',
+        args: {
+          slipId,
+          recipient: merchantAccount.address,
+          relayer: '0x0000000000000000000000000000000000000000',
+        },
+      }) as (`0x${string}`)[];
+      const cashData = encodeAbiParameters(parseAbiParameters('uint256, uint256'), [net, 0n]);
+      const transferTopics = encodeEventTopics({
+        abi: ERC20_PERMIT_EIP3009_ABI,
+        eventName: 'Transfer',
+        args: { from: CANONICAL_VAULT_V33_ADDRESS, to: merchantAccount.address },
+      }) as (`0x${string}`)[];
+      const transferData = encodeAbiParameters(parseAbiParameters('uint256'), [net]);
+      return [
+        { address: USDC_BASE_ADDRESS, topics: transferTopics, data: transferData },
+        { address: CANONICAL_VAULT_V33_ADDRESS, topics: cashTopics, data: cashData },
+      ];
+    };
 
     let settleCallCount = 0;
     const mockPublicClient: TollboothPublicClient = {
+      getChainId: async () => 8453,
       readContract: async ({ functionName, args }) => {
         const queriedId = BigInt((args?.[0] as bigint) ?? 0n);
         if (functionName === 'slips') {
+          if (queriedId === 999n) {
+            return [
+              USDC_BASE_ADDRESS,
+              392_500n,
+              1_795_100_000n,
+              NO_TAKE_BACK_LOCK,
+              merchantAccount.address,
+              refundClaimAccount.address,
+              SlipStatus.ACTIVE,
+            ] as const;
+          }
           if (queriedId === 901n) {
-            // Unlocked slip (should fail requireNoTakeBack)
             return [
               USDC_BASE_ADDRESS,
               overpaidSlipGross,
@@ -756,7 +843,7 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
             NO_TAKE_BACK_LOCK,
             creatorAccount.address,
             claimAccount.address,
-            SlipStatus.ACTIVE,
+            settledSlipIds.has(queriedId) ? SlipStatus.CASHED : SlipStatus.ACTIVE,
           ] as const;
         }
         if (functionName === 'nonces') {
@@ -765,14 +852,27 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
         throw new Error(`Unexpected readContract: ${functionName}`);
       },
       getBlock: async () => ({ timestamp: 1_795_100_000n, number: 38_700_000n }),
-      getTransactionReceipt: async () => ({
-        status: 'success',
-        blockNumber: 38_700_001n,
-        logs: [],
-      }),
+      getTransactionReceipt: async ({ hash }) => {
+        if (hash.toLowerCase() === settledTxHash904.toLowerCase()) {
+          return {
+            status: 'success',
+            blockNumber: 38_700_010n,
+            transactionHash: settledTxHash904,
+            logs: makeCashedLogs(904n, overpaidSlipNet),
+          };
+        }
+        return {
+          status: 'success',
+          blockNumber: 38_700_001n,
+          transactionHash: settledTxHash900,
+          logs: makeCashedLogs(900n, overpaidSlipNet),
+        };
+      },
     };
 
-    const replayGuard = new SlipReplayGuard();
+    const replayStore = createInMemoryPaymentReplayStore({ nowSec: () => 1_795_100_000 });
+    const persistedRefunds: string[] = [];
+    let lastSettledContext: any = null;
 
     const handler = withCryptoSlip(
       {
@@ -782,36 +882,42 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
         merchantLabel: 'Compute API',
         requireNoTakeBack: true,
         publicClient: mockPublicClient,
-        replayGuard,
+        replayStore,
+        singleProcess: true,
+        nowSec: () => 1_795_100_000,
         settler: async () => {
           settleCallCount += 1;
-          // Simulate 40ms network relay latency so concurrent request #2 races in-flight!
           await new Promise((r) => setTimeout(r, 40));
-          return {
-            txHash: settledTxHash,
-            blockNumber: 38_700_001,
-            blockTimestamp: 1_795_100_002,
-          };
+          settledSlipIds.add(900n);
+          return { txHash: settledTxHash900 };
         },
       },
       async (_req, ctx) => {
-        // Endpoint metered actual compute usage at 1.10 USDC (1_100_000n) out of 1.4925 USDC paid net
+        lastSettledContext = ctx;
         const baseResp = Response.json({
           ok: true,
           settledNet: ctx.netAmount.toString(),
           slipId: ctx.slipId,
         });
         return attachRefundSlipHeader(baseResp, {
-          asset: 'USDC',
-          paidNetAmount: ctx.netAmount,
+          settlement: ctx,
           usedNetAmount: 1_100_000n,
-          mintRefundSlip: async ({ refundDelta, cancelLockedUntil }) => {
-            expect(cancelLockedUntil).toBe(NO_TAKE_BACK_LOCK);
-            expect(refundDelta).toBe(392_500n);
-            return {
-              slipId: '999',
-              claimKey: TEST_KEY_REFUND_CLAIM,
-            };
+          publicClient: mockPublicClient,
+          replayStore,
+          includeClaimLinkInHeader: true,
+          source: {
+            kind: 'mint',
+            mintRefundSlip: async ({ refundDelta, cancelLockedUntil }) => {
+              expect(cancelLockedUntil).toBe(NO_TAKE_BACK_LOCK);
+              expect(refundDelta).toBe(392_500n);
+              return {
+                slipId: '999',
+                claimKey: TEST_KEY_REFUND_CLAIM,
+              };
+            },
+          },
+          onRefundIssued: (r) => {
+            persistedRefunds.push(r.slipUrl);
           },
         });
       },
@@ -878,12 +984,14 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
     const statuses = [raceResp1.status, raceResp2.status].sort((a, b) => a - b);
     expect(statuses).toEqual([200, 409]);
     expect(settleCallCount).toBe(1);
+    expect(persistedRefunds).toHaveLength(1);
 
     const winner = raceResp1.status === 200 ? raceResp1 : raceResp2;
     const loser = raceResp1.status === 409 ? raceResp1 : raceResp2;
     expect(loser.headers.get(X_CRYPTOSLIP_ERROR_HEADER)).toBe('slip_in_flight');
+    expect(winner.headers.get('Cache-Control')).toBe('private, no-store');
 
-    // Winner carries verified receipt header AND stateless No-take-back refund slip header!
+    // Winner carries verified receipt header AND on-chain-checked refund slip headers!
     const receiptHeader = winner.headers.get(X_PAYMENT_RECEIPT_HEADER);
     expect(receiptHeader).toBeTruthy();
     const decodedReceipt = decodeReceiptHeaderValue(receiptHeader!);
@@ -895,29 +1003,34 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
     expect(refundSlipUrl).toBeTruthy();
     expect(refundSlipUrl).toContain('https://slip.naraprotocol.io/#startapp=slip_999_');
     expect(refundSlipUrl).toContain('_cl9999999999_');
+    expect(winner.headers.get(X_PAYMENT_REFUND_SLIP_ID_HEADER)).toBe('999');
     expect(winner.headers.get(X_PAYMENT_REFUND_AMOUNT_HEADER)).toBe('392500');
     const parsedRefund = parseSlipUrl(refundSlipUrl!);
     expect(parsedRefund?.cancelLockedUntil).toBe(OFFGRID_PERMANENT_LOCK_UNTIL);
 
-    // 7D. Subsequent sequential replay of #900 -> 409 slip_already_settled
+    // 7D. Subsequent sequential replay of #900 -> 409 already_used with stored receipt (Path A claimKey verified)
     const replayResp = await handler(
       new Request('https://slip.naraprotocol.io/api/infer', {
         headers: { [X_SLIP_HEADER]: validLockedSlip.webUrl },
       }),
     );
     expect(replayResp.status).toBe(409);
-    expect(replayResp.headers.get(X_CRYPTOSLIP_ERROR_HEADER)).toBe('slip_already_settled');
+    expect(replayResp.headers.get(X_CRYPTOSLIP_ERROR_HEADER)).toBe('already_used');
+    expect(replayResp.headers.get(X_PAYMENT_RECEIPT_HEADER)).toBeTruthy();
 
     // 7E. Sub-minimum dust refund (< $0.10 USDC) skips minting cleanly without error
     const dustCallback = vi.fn();
     const untouched = await attachRefundSlipHeader(Response.json({ ok: true }), {
-      asset: 'USDC',
-      paidNetAmount: 1_000_000n,
-      usedNetAmount: 950_000n, // 0.05 USDC < 0.10 USDC v33 minimum
-      mintRefundSlip: dustCallback,
+      settlement: lastSettledContext,
+      usedNetAmount: overpaidSlipNet - 50_000n, // 0.05 USDC < 0.10 USDC v33 minimum
+      publicClient: mockPublicClient,
+      replayStore,
+      source: { kind: 'mint', mintRefundSlip: dustCallback },
+      onRefundIssued: vi.fn(),
     });
     expect(dustCallback).not.toHaveBeenCalled();
     expect(untouched.headers.get(X_PAYMENT_REFUND_SLIP_HEADER)).toBeNull();
+    expect(untouched.headers.get(X_PAYMENT_REFUND_STATUS_HEADER)).toBe('below_minimum');
 
     // 7F. V-05 Combine mixed-creator guard + Hono & Express middleware adapters
     const mw = withCryptoSlip({
@@ -925,14 +1038,16 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
       asset: 'USDC',
       minNetAmount: requiredNet,
       publicClient: mockPublicClient,
-      settler: async () => ({
-        txHash: keccak256(stringToHex('mw-hono-express-tx')),
-        blockNumber: 38_700_010,
-        blockTimestamp: 1_795_100_020,
-      }),
+      replayStore,
+      singleProcess: true,
+      nowSec: () => 1_795_100_000,
+      settler: async () => {
+        settledSlipIds.add(904n);
+        return { txHash: settledTxHash904 };
+      },
     });
 
-    // V-05: Combining locked slip #900 (creator 1) + locked slip #902 (creator 2) is rejected!
+    // V-05: Combining locked slip #903 (creator 1) + locked slip #902 (creator 2) is rejected!
     const mixedCombineHeader = JSON.stringify({
       kind: 'combine',
       vault: 'v33',
@@ -991,9 +1106,10 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
     );
     expect(nextCalled).toBe(true);
     expect(expressHeadersOut[X_PAYMENT_RECEIPT_HEADER]).toBeTruthy();
+    expect(expressHeadersOut['Cache-Control']).toBe('private, no-store');
   });
 
-  it('8. Path C (X-Payment-Tx) verifies SlipSplitAndPaid + overpayment (overpaidNetAmount > 0n), locks consumed slipId, and enforces combine V-03 + InvalidSigner pre-checks', async () => {
+  it('8. Path C (signed X-Payment-Tx) verifies SlipSplitAndPaid + overpayment (overpaidNetAmount > 0n), locks consumed slipId, and enforces combine V-03 + InvalidSigner pre-checks', async () => {
     const requiredNet = 1_000_000n; // 1.00 USDC
     const splitPaymentGross = 1_500_000n; // 1.50 USDC gross -> 7,500 fee -> 1,492,500 net (492,500 overpaid!)
     const splitNet = deductProtocolFeeCeiling(splitPaymentGross);
@@ -1023,17 +1139,20 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
     }) as (`0x${string}`)[];
     const transferData = encodeAbiParameters(parseAbiParameters('uint256'), [splitNet]);
 
+    const mockNowSec = 1_795_400_010;
     const mockClient: TollboothPublicClient = {
-      readContract: async ({ functionName }) => {
+      getChainId: async () => 8453,
+      readContract: async ({ functionName, args }) => {
         if (functionName === 'slips') {
+          const id = BigInt((args?.[0] as bigint) ?? 0n);
           return [
             USDC_BASE_ADDRESS,
-            1_000_000n, // $1.00 each (so 2 slips = $2.00 total backing)
+            id === 777n ? 2_000_000n : 1_000_000n,
             1_795_000_000n,
             NO_TAKE_BACK_LOCK,
             creatorAccount.address,
             claimAccount.address,
-            SlipStatus.ACTIVE,
+            id === 777n ? SlipStatus.SPLIT : SlipStatus.ACTIVE,
           ] as const;
         }
         return 0n;
@@ -1050,14 +1169,16 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
       }),
     };
 
-    const replayGuard = new SlipReplayGuard();
+    const replayStore = createInMemoryPaymentReplayStore({ nowSec: () => 1_795_399_900 });
     const txHandler = withCryptoSlip(
       {
         merchantAddress: merchantAccount.address,
         asset: 'USDC',
         minNetAmount: requiredNet,
         publicClient: mockClient,
-        replayGuard,
+        replayStore,
+        singleProcess: true,
+        nowSec: () => mockNowSec,
       },
       async (_req, ctx) =>
         Response.json({
@@ -1069,10 +1190,14 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
         }),
     );
 
-    // 8A. X-Payment-Tx for SlipSplitAndPaid with overpayment passes & preserves exact 492,500 overpaidNetAmount
+    // 8A. Signed Path C X-Payment-Tx for SlipSplitAndPaid with overpayment preserves exact 492,500 overpaidNetAmount
+    const proofHeaders = await signPaymentProof(claimAccount, {
+      merchant: merchantAccount.address,
+      txHash: popupSplitTxHash,
+    });
     const txResp = await txHandler(
       new Request('https://slip.naraprotocol.io/api/paid', {
-        headers: { [X_PAYMENT_TX_HEADER]: popupSplitTxHash },
+        headers: proofHeaders,
       }),
     );
     expect(txResp.status).toBe(200);
@@ -1091,7 +1216,7 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
       overpaidNetAmount: '492500',
     });
 
-    // 8B. Discovered slipId #777 is locked in SlipReplayGuard against subsequent X-Slip replay!
+    // 8B. Discovered slipId #777 is recorded in replayStore against subsequent X-Slip replay!
     const slip777 = encodeSlipUrl({
       id: '777',
       amount: 1.5,
@@ -1107,14 +1232,36 @@ describe('@cryptoslip/sdk — middleware.ts (withCryptoSlip 402 Tollbooth, V-03 
       }),
     );
     expect(slipReplayResp.status).toBe(409);
-    expect(slipReplayResp.headers.get(X_CRYPTOSLIP_ERROR_HEADER)).toBe('slip_already_settled');
+    expect(slipReplayResp.headers.get(X_CRYPTOSLIP_ERROR_HEADER)).toBe('already_used');
 
     // 8C. Combine V-03 dust cliff: 2 slips ($2.00 = 2_000_000n) minus 1_950_000n leaves 50_000n (< 100_000n min) -> dust_cliff
+    const sig801 = await signRearrangePermit(TEST_KEY_CLAIM, {
+      slipId: 801n,
+      slipIds: [801n, 802n],
+      paymentAmount: 1_950_000n,
+      merchant: merchantAccount.address,
+      changeReceiver: CANONICAL_VAULT_V33_ADDRESS,
+      newChangeSigner: claimAccount.address,
+      nonce: 0n,
+      deadline: 1_899_999_999n,
+      vault: 'v33',
+    });
+    const sig802 = await signRearrangePermit(TEST_KEY_CLAIM, {
+      slipId: 802n,
+      slipIds: [801n, 802n],
+      paymentAmount: 1_950_000n,
+      merchant: merchantAccount.address,
+      changeReceiver: CANONICAL_VAULT_V33_ADDRESS,
+      newChangeSigner: claimAccount.address,
+      nonce: 0n,
+      deadline: 1_899_999_999n,
+      vault: 'v33',
+    });
     const combineDustHeader = JSON.stringify({
       kind: 'combine',
       vault: 'v33',
       slipIds: ['801', '802'],
-      signatures: ['0x' + '11'.repeat(65), '0x' + '22'.repeat(65)],
+      signatures: [sig801.signature, sig802.signature],
       paymentAmount: '1950000',
       merchant: merchantAccount.address,
       changeReceiver: CANONICAL_VAULT_V33_ADDRESS,

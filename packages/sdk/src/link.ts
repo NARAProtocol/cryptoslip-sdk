@@ -104,50 +104,247 @@ const TELEGRAM_HOST_RE = /(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog)$/i;
 // Secret Detection & Fragment-Only Transport Guards
 // ============================================================================
 
-/** Checks whether a string contains a raw/URL-encoded claim key (`_k<64hex>`), sealed prefix (`_s<48hex>`), or `seal=`. */
-export const containsClaimKey = (raw: string): boolean => {
+export const COMPACT_SLIP_HEADER_RE = /^slip_\d+_[0-9-]+_[0123](?:_|$)/i;
+
+/** What a claim-secret text form holds. */
+export type ClaimSecretKind =
+  | 'claim-key'
+  | 'sealed-key-prefix'
+  | 'seal-token'
+  | 'code-salt'
+  | 'claim-code'
+  | 'voice-key'
+  | 'note-key'
+  | 'binary-payload';
+
+/**
+ * Which checks treat a form as a secret. The relay body check and the tool-output redactor treat every
+ * form as a secret; the link checks are narrower on purpose:
+ * - `claim`: alone it takes or unseals a slip. `containsClaimKey`, `safeTelegramInitData` and the relay
+ *   client's Telegram initData check refuse it.
+ * - `fragment`: half of a code credential, or a private fragment secret. `requiresFragmentOnlyTransport`
+ *   refuses it as well.
+ * - `startapp-salt`: the `_z` salt of a code payload. A Telegram `startapp` link carries it by design.
+ * - `bare-hex`: a bare 64-hex value. It looks exactly like a public hash (Telegram initData even carries
+ *   `hash=<64 hex>`), so only the relay body check and the redactor treat it as a key.
+ */
+export type ClaimSecretScope = 'claim' | 'fragment' | 'startapp-salt' | 'bare-hex';
+
+export interface ClaimSecretTextForm {
+  /** Stable name of the form. */
+  readonly id: string;
+  readonly kind: ClaimSecretKind;
+  readonly scope: ClaimSecretScope;
+  /** The parameter name (`k` in `&k=`) when the form is a fragment parameter. */
+  readonly param?: string;
+  /** The payload flag (`k` in `_k<64hex>`) when the form is part of a `slip_` payload. */
+  readonly payloadFlag?: string;
+  /** RegExp source. Group 1 is the text a redactor keeps (boundary and name); group 2 is the secret. */
+  readonly source: string;
+  /** RegExp flags, never `g`: each user adds it where it needs it. */
+  readonly flags: '' | 'i';
+  /** The text a redactor writes in place of group 2. */
+  readonly marker: string;
+}
+
+// A parameter starts after any character that cannot be part of a name, or after a percent-encoded
+// character (`%26k%3D`, also encoded twice), and its `=` may be percent-encoded as well.
+const PARAM_START = String.raw`(?:^|[^A-Za-z0-9_-]|%(?:25)*[0-9A-Fa-f]{2})`;
+const PARAM_EQUALS = String.raw`(?:=|%(?:25)*3[Dd])\s*`;
+const paramForm = (
+  id: string,
+  kind: ClaimSecretKind,
+  scope: ClaimSecretScope,
+  param: string,
+  value: string,
+  flags: '' | 'i',
+): ClaimSecretTextForm =>
+  Object.freeze({
+    id,
+    kind,
+    scope,
+    param,
+    source: `(${PARAM_START}${param}${PARAM_EQUALS})(${value})`,
+    flags,
+    marker: '[REDACTED]',
+  });
+
+/**
+ * Every way a claim secret appears in text that the SDK writes or reads: one list for the link checks of
+ * this file, the tool-output redactor (`redactSecretsFromToolOutput`) and the relay client's leak check,
+ * so they cannot drift apart. A redactor applies the forms in this order. The forms the redactor knew
+ * before this list (`_k`, `_s`, `vk=`, `en=`, `code=`, `seal=` and the bare key) keep their markers and
+ * their order, so its output for text that holds only those forms is unchanged.
+ */
+export const CLAIM_SECRET_TEXT_FORMS: readonly ClaimSecretTextForm[] = Object.freeze([
+  // `_k<64hex>` and `_k0x<64hex>` in a payload. No end boundary: a key followed by more hex still goes.
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'long-claim-key',
+    kind: 'claim-key',
+    scope: 'claim',
+    payloadFlag: 'k',
+    source: String.raw`((?:^|[^0-9a-zA-Z])k)(?:0x)?([0-9a-f]{64})`,
+    flags: 'i',
+    marker: '[REDACTED_CLAIM_KEY]',
+  }),
+  // `_s<48hex>`: the public half of a sealed open link, which with the seal gives the whole key.
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'long-sealed-prefix',
+    kind: 'sealed-key-prefix',
+    scope: 'claim',
+    payloadFlag: 's',
+    source: String.raw`((?:^|[^0-9a-zA-Z])s)([0-9a-f]{48})`,
+    flags: 'i',
+    marker: '[REDACTED_SEAL]',
+  }),
+  paramForm('voice-key', 'voice-key', 'fragment', 'vk', '[A-Za-z0-9_-]{4,}', 'i'),
+  paramForm('note-key', 'note-key', 'fragment', 'en', '[A-Za-z0-9_-]{4,}', 'i'),
+  paramForm('claim-code', 'claim-code', 'fragment', 'code', '[A-Za-z0-9_-]{4,}', 'i'),
+  paramForm('seal-token', 'seal-token', 'claim', 'seal', '[A-Za-z0-9_-]{4,}', 'i'),
+  paramForm('seal-token-alias', 'seal-token', 'claim', 'l', '[A-Za-z0-9_-]{40,}', 'i'),
+  // Compact links: `&k=` (32 bytes) and `&s=` (24 bytes) in base64url, read by expandCompactSlipHash.
+  paramForm('compact-claim-key', 'claim-key', 'claim', 'k', '[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])', ''),
+  paramForm('compact-sealed-prefix', 'sealed-key-prefix', 'claim', 's', '[A-Za-z0-9_-]{32}(?![A-Za-z0-9_-])', ''),
+  paramForm('compact-code-salt', 'code-salt', 'fragment', 'z', '[A-Za-z0-9_-]{4,}', 'i'),
+  // `_z<32hex>`: half of a code credential. Allowed in a Telegram startapp, so not in containsClaimKey.
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'code-salt',
+    kind: 'code-salt',
+    scope: 'startapp-salt',
+    payloadFlag: 'z',
+    source: String.raw`((?:^|[^0-9a-zA-Z])z)([0-9a-f]{32})`,
+    flags: 'i',
+    marker: '[REDACTED_SALT]',
+  }),
+  // The 69-byte binary payload ("CSLP" magic) as hex or as base64 / base64url. It holds a key or a salt.
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'binary-payload-hex',
+    kind: 'binary-payload',
+    scope: 'claim',
+    source: String.raw`(^|[^0-9a-f])((?:0x)?43534c50[0-9a-f]{130})`,
+    flags: 'i',
+    marker: '[REDACTED_SLIP_PAYLOAD]',
+  }),
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'binary-payload-base64',
+    kind: 'binary-payload',
+    scope: 'claim',
+    source: String.raw`(^|[^A-Za-z0-9+/_-])(Q1NMU[A-Za-z0-9+/_-]{87})`,
+    flags: '',
+    marker: '[REDACTED_SLIP_PAYLOAD]',
+  }),
+  // A bare key, with or without 0x. Last, so the named forms above keep their own markers.
+  Object.freeze<ClaimSecretTextForm>({
+    id: 'raw-hex-key',
+    kind: 'claim-key',
+    scope: 'bare-hex',
+    source: String.raw`(^|[^0-9a-fA-F])((?:0x)?[0-9a-fA-F]{64})(?![0-9a-fA-F])`,
+    flags: '',
+    marker: '[REDACTED_SECRET]',
+  }),
+]);
+
+const ALL_CLAIM_SECRET_SCOPES: readonly ClaimSecretScope[] = ['claim', 'fragment', 'startapp-salt', 'bare-hex'];
+
+// Compiled once. The exported list holds only strings, so no caller can change these.
+const CLAIM_SECRET_MATCHERS = CLAIM_SECRET_TEXT_FORMS.map((form) => ({
+  scope: form.scope,
+  once: new RegExp(form.source, form.flags),
+  all: new RegExp(form.source, `${form.flags}g`),
+}));
+
+const matchesClaimSecretForm = (
+  candidate: string,
+  scopes: readonly ClaimSecretScope[],
+  isPublicHex?: (hex: string) => boolean,
+): boolean =>
+  CLAIM_SECRET_MATCHERS.some((m) => {
+    if (!scopes.includes(m.scope)) return false;
+    if (m.scope !== 'bare-hex' || !isPublicHex) return m.once.test(candidate);
+    for (const found of candidate.matchAll(m.all)) {
+      if (!isPublicHex((found[2] ?? '').replace(/^0x/i, '').toLowerCase())) return true;
+    }
+    return false;
+  });
+
+// Decodes every valid %XX / UTF-8 percent-encoded run on its own, leaving malformed '%' escapes
+// untouched so a stray "100%" in the same text cannot turn off decoded secret detection.
+const decodePercentTolerant = (input: string): string => {
+  if (!input.includes('%')) return input;
+  return input.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run.replace(/%[0-9a-fA-F]{2}/g, (byte) => {
+        try {
+          return decodeURIComponent(byte);
+        } catch {
+          return byte;
+        }
+      });
+    }
+  });
+};
+
+// Tests the text as it is, with `+` read as a space, and after up to two rounds of tolerant URL decoding.
+const someDecodedRound = (raw: string, test: (candidate: string) => boolean): boolean => {
   let value = raw || '';
   for (let i = 0; i < 3; i++) {
-    if (
-      /(?:^|[^0-9a-zA-Z])(?:k(?:0x)?[0-9a-f]{64}|s[0-9a-f]{48})(?:[^0-9a-f]|$)/i.test(value) ||
-      /(?:^|[#&?])seal=[A-Za-z0-9_-]{40,120}(?:[&#]|$)/i.test(value)
-    ) {
-      return true;
+    const spaceNormalized = value.replace(/\+/g, ' ');
+    for (const candidate of [value, spaceNormalized]) {
+      if (test(candidate)) return true;
     }
-    try {
-      const decoded = decodeURIComponent(value);
-      if (decoded === value) break;
-      value = decoded;
-    } catch {
-      break;
-    }
+    const decoded = decodePercentTolerant(spaceNormalized);
+    if (decoded === value || decoded === spaceNormalized) break;
+    value = decoded;
   }
   return false;
 };
 
 /**
+ * Strips every claim-secret text form of `CLAIM_SECRET_TEXT_FORMS` from a single string, failing
+ * closed if any encoded secret still matches after tolerant decoding. Used by error-message scrubbers
+ * in `operations.ts` and `batch.ts` so they share the exact same form list as `policy.ts`.
+ */
+export function redactClaimSecretText(input: string): string {
+  let out = input;
+  for (const form of CLAIM_SECRET_TEXT_FORMS) {
+    const re = new RegExp(form.source, `${form.flags}g`);
+    out = out.replace(re, (_match: string, kept: string) => `${kept}${form.marker}`);
+  }
+  return containsClaimSecretText(out) ? '[REDACTED_SECRET]' : out;
+}
+
+/**
+ * True when the text holds any form of `CLAIM_SECRET_TEXT_FORMS` in the given scopes (all by default),
+ * also when URL-encoded. `isPublicHex` receives a bare 64-hex match (lowercase, without `0x`) and returns
+ * true to leave it alone; only the `bare-hex` form asks it.
+ */
+export function containsClaimSecretText(
+  raw: string,
+  options?: { scopes?: readonly ClaimSecretScope[]; isPublicHex?: (hex: string) => boolean },
+): boolean {
+  const scopes = options?.scopes ?? ALL_CLAIM_SECRET_SCOPES;
+  return someDecodedRound(raw, (candidate) => matchesClaimSecretForm(candidate, scopes, options?.isPublicHex));
+}
+
+/** Checks whether a string contains a raw/URL-encoded claim key (`_k<64hex>`), sealed prefix (`_s<48hex>`), or `seal=`/`l=`. */
+export const containsClaimKey = (raw: string): boolean =>
+  containsClaimSecretText(raw, { scopes: ['claim'] });
+
+/**
  * True for any payload or URL carrying claim keys, Slip Seal tokens, claim codes, or private voice/note markers
- * (`_vn1`, `&vk=`, `&en=`, `&code=`). Such links MUST NEVER enter HTTP query strings or `t.me` URLs.
+ * (`_vn1`, `&vk=`, `&en=`, `&code=`, `&z=`, `_V`). Such links MUST NEVER enter HTTP query strings or `t.me` URLs.
  */
 export const requiresFragmentOnlyTransport = (raw: string): boolean => {
   if (containsClaimKey(raw)) return true;
-  let value = raw || '';
-  for (let i = 0; i < 3; i++) {
-    if (
-      /(?:^|_)vn\d+(?:_|[&#?]|$)/i.test(value) ||
-      /(?:^|[#&?])(?:vk|en|code)=[A-Za-z0-9_-]{4,}/i.test(value)
-    ) {
-      return true;
-    }
-    try {
-      const decoded = decodeURIComponent(value);
-      if (decoded === value) break;
-      value = decoded;
-    } catch {
-      break;
-    }
-  }
-  return false;
+  return someDecodedRound(
+    raw,
+    (candidate) =>
+      /(?:^|_)vn\d+(?:_|[&#?\s]|$)/i.test(candidate) ||
+      /(?:^|_)V(?:_|[&#?\s]|$)/.test(candidate) ||
+      matchesClaimSecretForm(candidate, ['fragment']),
+  );
 };
 
 export const safeTelegramInitData = (raw: unknown): string | undefined =>
@@ -224,21 +421,22 @@ export const parseAmountToken = (token: string | undefined): number => {
 export function sanitizeSlipNote(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
   const cleaned = raw
-    .replace(/https?:\/\/\S+/gi, '')
-    .replace(/\bslip_[A-Za-z0-9_-]+/gi, '')
-    .replace(/\bseal=[A-Za-z0-9_-]{16,}/gi, '')
-    .replace(/0x[0-9a-fA-F]{6,}/g, '')
-    .replace(/\b[0-9a-fA-F]{16,}\b/g, '')
-    .replace(/\b[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\b/g, '')
-    .replace(/\b[0-9A-HJ-NP-TV-Z]{4}\s+[0-9A-HJ-NP-TV-Z]{4}\s+[0-9A-HJ-NP-TV-Z]{4}\b/g, '')
-    .replace(/\b[0-9A-HJ-NP-TV-Z]{12}\b/g, '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bslip_[A-Za-z0-9_-]+/gi, ' ')
+    .replace(/(?:^|[^A-Za-z0-9])(?:_?[ksz])?(?:0x)?[0-9a-fA-F]{16,}/gi, ' ')
+    .replace(/(?:^|[^A-Za-z0-9])(?:seal|l|s|k|z|vk|en|code)=\s*[A-Za-z0-9_%+-]{4,}/gi, ' ')
+    .replace(/(?:^|_)(?:[vV][nN]\d+|V)(?:_|[^A-Za-z0-9]|$)/g, ' ')
+    .replace(/0x[0-9a-fA-F]{6,}/gi, ' ')
+    .replace(/\b[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\b/g, ' ')
+    .replace(/\b(?=[A-Za-z0-9\s]{0,13}\d)[A-Za-z0-9]{4}\s+[A-Za-z0-9]{4}\s+[A-Za-z0-9]{4}\b/g, ' ')
+    .replace(/\b(?=[A-Za-z0-9]{0,11}\d)[A-Za-z0-9]{12}\b/g, ' ')
     .replace(/[<>"'`\\]/g, '')
     .replace(/\p{Extended_Pictographic}/gu, '')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
     .replace(FORBIDDEN_NOTE_WORDS_RE, '')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned.slice(0, 36).trim();
+  return cleaned.slice(0, 90).trim();
 }
 
 const sanitizeShortLabel = (raw: string | null | undefined, maxLen: number): string | undefined => {
@@ -329,18 +527,130 @@ export const encodeSlipPayload = (input: EncodeSlipLinkInput): string => {
   return parts.join('_');
 };
 
+const SDK_B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+export const hexToBase64Url = (hexRaw: string): string => {
+  const hex = (hexRaw || '').replace(/^0x/i, '').toLowerCase();
+  if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(hex)) {
+    throw new Error('Invalid hex for base64url encoding');
+  }
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < bytes.length ? bytes[i + 1]! : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2]! : 0;
+    out += SDK_B64URL_ALPHABET[b0 >> 2];
+    out += SDK_B64URL_ALPHABET[((b0 & 3) << 4) | (b1 >> 4)];
+    if (i + 1 < bytes.length) out += SDK_B64URL_ALPHABET[((b1 & 15) << 2) | (b2 >> 6)];
+    if (i + 2 < bytes.length) out += SDK_B64URL_ALPHABET[b2 & 63];
+  }
+  return out;
+};
+
+export const base64UrlToHex = (b64: string, expectedBytes: number): string | null => {
+  if (!b64 || !/^[A-Za-z0-9_-]+$/.test(b64)) return null;
+  const expectedChars = Math.ceil((expectedBytes * 4) / 3);
+  if (b64.length !== expectedChars) return null;
+  const bytes = new Uint8Array(expectedBytes);
+  let byteIdx = 0;
+  for (let i = 0; i < b64.length; i += 4) {
+    const c0 = SDK_B64URL_ALPHABET.indexOf(b64[i]!);
+    const c1 = SDK_B64URL_ALPHABET.indexOf(b64[i + 1]!);
+    const c2 = i + 2 < b64.length ? SDK_B64URL_ALPHABET.indexOf(b64[i + 2]!) : 0;
+    const c3 = i + 3 < b64.length ? SDK_B64URL_ALPHABET.indexOf(b64[i + 3]!) : 0;
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return null;
+    if (byteIdx < expectedBytes) bytes[byteIdx++] = (c0 << 2) | (c1 >> 4);
+    if (i + 2 < b64.length && byteIdx < expectedBytes) bytes[byteIdx++] = ((c1 & 15) << 4) | (c2 >> 2);
+    if (i + 3 < b64.length && byteIdx < expectedBytes) bytes[byteIdx++] = ((c2 & 3) << 6) | c3;
+  }
+  if (byteIdx !== expectedBytes) return null;
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  if (hexToBase64Url(hex) !== b64) return null;
+  return hex;
+};
+
+export const expandCompactSlipHash = (rawHashOrHref: string): string => {
+  const clean = (rawHashOrHref || '').trim();
+  if (!clean) return '';
+  let hash = '';
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx >= 0) {
+    hash = clean.slice(hashIdx + 1).replace(/^\/?/, '');
+  } else if (!/^https?:/i.test(clean) && !clean.includes('?')) {
+    hash = clean.replace(/^\/?/, '');
+  }
+  if (!hash) return '';
+  const ampIdx = hash.indexOf('&');
+  const firstPart = ampIdx >= 0 ? hash.slice(0, ampIdx) : hash;
+  if (!firstPart.startsWith('slip_')) return '';
+  const parts = firstPart.split('_');
+  if (parts.length < 4) return '';
+  const id = parts[1] || '';
+  const amtTok = parts[2] || '';
+  const vCode = parts[3] || '';
+  if (!/^\d{1,20}$/.test(id) || /^0+$/.test(id)) return '';
+  if (parseAmountToken(amtTok) <= 0) return '';
+  if (vCode !== '0' && vCode !== '1' && vCode !== '2' && vCode !== '3') return '';
+
+  const params = new URLSearchParams(ampIdx >= 0 ? hash.slice(ampIdx + 1) : '');
+  const sB64 = params.get('s') ?? '';
+  const kB64 = params.get('k') ?? '';
+  const zB64 = params.get('z') ?? '';
+  const sHex = sB64 ? base64UrlToHex(sB64, 24) : null;
+  const kHex = kB64 ? base64UrlToHex(kB64, 32) : null;
+  const zHex = zB64 ? base64UrlToHex(zB64, 16) : null;
+  if ((sB64 && !sHex) || (kB64 && !kHex) || (zB64 && !zHex)) return '';
+
+  const credCount = Number(Boolean(sHex)) + Number(Boolean(kHex)) + Number(Boolean(zHex));
+  if (credCount !== 1) return '';
+
+  const mode: SlipLinkMode = zHex ? 'code' : 'open';
+  const vault: VaultTag = vCode === '3' ? 'v33' : vCode === '2' ? 'v32' : vCode === '1' ? 'v3' : 'v2';
+  const flags = parts.slice(4);
+  if (!flags.every((f) => f === 'E' || f === 'B' || f === 'N' || f === 'L' || f === 'V')) return '';
+  if (flags.filter((f) => f === 'E' || f === 'B' || f === 'N').length > 1) return '';
+
+  const out = ['slip', id, amtTok, mode];
+  if (vault === 'v33') out.push('v33');
+  else if (vault === 'v32') out.push('v32');
+  else if (vault === 'v3') out.push('v3');
+  if (flags.includes('E')) out.push('eth');
+  else if (flags.includes('B')) out.push('btc');
+  else if (flags.includes('N')) out.push('nara');
+  if (flags.includes('L') && isV32ProtocolVault(vault)) {
+    out.push(`cl${OFFGRID_PERMANENT_LOCK_UNTIL}`);
+  }
+  if (flags.includes('V') && !sHex) {
+    out.push('vn1');
+  }
+  if (sHex) out.push(`s${sHex}`);
+  else if (kHex) out.push(`k${kHex}`);
+  else if (zHex) out.push(`z${zHex}`);
+  return out.join('_');
+};
+
 /** Extract the raw start parameter from a full link, a deep link, or a bare payload. */
 export const extractStartParam = (raw: string): string => {
   let clean = (raw || '').trim();
   if (/^ethereum:/i.test(clean)) return clean;
+  const expanded = expandCompactSlipHash(clean);
+  if (expanded) return expanded;
   const m = clean.match(/(?:[?#&]|^)(?:startapp|start)=([A-Za-z0-9_-]+)/);
   if (m?.[1]) return m[1];
   const pay = clean.match(/(?:[?#&]|^)pay=([A-Za-z0-9_-]+)/);
   if (pay?.[1]) return pay[1];
-  clean = clean.replace(/^.*\/(?=slip_|pay_|pos_|ref_)/, '');
+  clean = clean.replace(/^.*[#/](?=slip_|pay_|pos_|ref_|restore_)/, '');
   if (/^(?:slip_|pay_|pos_|ref_|restore_)/i.test(clean)) {
     clean = clean.split(/[&#?]/)[0] ?? clean;
   }
+  if (COMPACT_SLIP_HEADER_RE.test(clean)) return '';
   return clean;
 };
 
@@ -354,6 +664,7 @@ export const decodeSlipPayload = (raw: string): DecodedSlipLink | null => {
   if (amount <= 0) return null;
 
   const rawMode = (parts[3] || 'open').toLowerCase();
+  if (!['open', 'code', 'pin', 'rec', 'recipient'].includes(rawMode)) return null;
   const flags = parts.slice(4);
   const keyMatch = flags.map((p) => p.match(KEY_RE)).find(Boolean);
   const sealedKeyMatch = flags.map((p) => p.match(SEALED_KEY_PREFIX_RE)).find(Boolean);
@@ -623,7 +934,7 @@ export function parseSlipUrl(rawUrlOrPayload: string): ParsedSlipUrl | null {
     if (VOICE_KEY_FRAGMENT_RE.test(vk)) {
       result.voiceKey = vk;
     }
-    const seal = (hashParams.get('seal') || '').trim();
+    const seal = hashParams.get('seal') || hashParams.get('l') || '';
     if (SLIP_SEAL_TOKEN_RE.test(seal)) {
       result.socialSeal = seal;
     }

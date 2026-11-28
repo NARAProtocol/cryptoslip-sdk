@@ -10,14 +10,14 @@ Instead of handing an LLM standing authority over a master private key, hand it 
 - **`V-02` Out-of-Context `BoundedAgentPolicy` Firewall:** Deterministically enforces `maxPerCallUsdMicro`, `maxSpendsPerMinute`, `maxDailyUsdMicro`, `assertSafeDestination` (blocking burn addresses, token contracts, vaults, routers, and known public test addresses), optional recipient/domain allowlists, `redactSecretsFromToolOutput`, and `100%` Uniswap V4 `NARALiquidityHookV5` (`0x07d8F2Dfd121B10dE3176DeAb6A8C0eaa2646aCC`) swap enforcement.
 - **`V-03` Per-Slip Mutex & `$0.10` Remainder Guard:** Serializes concurrent tool calls via `SlipMutex` and prevents sub-minimum change reverts (`$0.10 USDC`, `100 sats` cbBTC, `0.000001` ETH/NARA).
 - **`V-04` Circle `TokenPaymasterV08` Default:** Headless agent operations default to self-funded `USDC` network fees via Circle `TokenPaymasterV08` (`0x0578cFB241215b77442a541325d6A4E6dFE700Ec`) + `Simple7702Account` (`0xe6Cae83BdE06E4c305530e199D7217f42808555B`).
-- **`V-05` Two-Slot Crash Journal & Stateless `Multicall3` Lineage Recovery:** Candidate keys during `keepSlip` and `splitAndPay` are journaled in a non-destructive `pendingTransition` slot before broadcast, surviving HTTP `502` drops and `SIGKILL` crashes cleanly. Passing `CRYPTOSLIP_OPERATOR_KEY` enables deterministic 1-round `Multicall3` chain recovery even in stateless containers (`CRYPTOSLIP_STATE_PATH=""`).
+- **`V-05` Two-Slot Crash Journal & Stateless `Multicall3` Lineage Recovery:** Candidate keys during `keepSlip` and `splitAndPay` are journaled in a non-destructive `pendingTransition` slot before broadcast, surviving HTTP `502` drops and `SIGKILL` crashes cleanly. Passing `CRYPTOSLIP_OPERATOR_KEY` enables deterministic 1-round `Multicall3` chain recovery even in stateless containers (`CRYPTOSLIP_STATE_PATH=""`). Without an operator key, a stateless container has no place to keep a key: the server then refuses every step that cannot be undone (`KEY_PERSISTENCE_REQUIRED`) and sends nothing. See "Where the pocket's keys live" below.
 
 ## Quick Start
 
-Install or invoke the exact Sigstore-verified version (`1.0.3`):
+Install or invoke the exact Sigstore-verified version (`1.0.4`):
 
 ```bash
-CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.3
+CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.4
 ```
 
 ### Claude Desktop / Claude Code / Cursor Configuration
@@ -27,7 +27,7 @@ CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.3
   "mcpServers": {
     "cryptoslip": {
       "command": "npx",
-      "args": ["@cryptoslip/mcp@1.0.3"],
+      "args": ["@cryptoslip/mcp@1.0.4"],
       "env": {
         "CRYPTOSLIP_URL": "<YOUR_SLIP_URL>",
         "CRYPTOSLIP_MAX_PER_CALL_USD": "0.50",
@@ -43,12 +43,12 @@ CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.3
 
 | Tool | Purpose |
 | :--- | :--- |
-| `cryptoslip_status` | Redacted slip & wallet balance, active vault (`v33`), rotation status, and policy caps (zero raw keys). |
-| `cryptoslip_pay_human` | Splits or creates a `#startapp=slip_...` link (or 12-char `scrypt` code) for X/Telegram/SMS human bounties (`No take-back` or revocable). |
-| `cryptoslip_batch_payout` | 1-tx `Multicall3` batch dispenser (`1..500` items) returning JSON or CSV `#` links with `bc_ea68lz8s` Builder Code. |
+| `cryptoslip_status` | Redacted slip & wallet balance, active vault (`v33`), rotation status, policy caps, and `heldPayouts` (payout slips whose links are not known to have reached the client: how many, how old, the total per asset) (zero raw keys). |
+| `cryptoslip_pay_human` | Splits or creates a `#startapp=slip_...` link (or 12-char `scrypt` code) for X/Telegram/SMS human bounties (`No take-back` or revocable). Optional `idempotencyKey`; see "Payouts, retries and held links". |
+| `cryptoslip_batch_payout` | 1-tx `Multicall3` batch dispenser (`1..500` items) returning JSON or CSV `#` links with `bc_ea68lz8s` Builder Code. Optional `idempotencyKey`; see "Payouts, retries and held links". |
 | `cryptoslip_pay_x402_or_merchant` | Pays an HTTP `402` endpoint or merchant wallet via `splitAndPay` under `BoundedAgentPolicy` + `SlipMutex`. |
-| `cryptoslip_verify_or_export_receipt` | Verifies or exports a cryptographic `PaymentReceiptBundleV1` (`JSON`, `CSV`, or printable HTML). |
-| `cryptoslip_reclaim_unclaimed` | `0%`-fee `refundSlipDirect` recovery for unclaimed revocable (`cancelLockedUntil == 0`) DM slips. |
+| `cryptoslip_verify_or_export_receipt` | Verifies or exports a cryptographic `PaymentReceiptBundleV1` (`JSON`, `CSV`, or printable HTML). Exported CSV rows, printable HTML, and signed 64-hex `orderId`/`merchantLabel` fields keep their public hashes intact while unrelated secrets are still scrubbed. |
+| `cryptoslip_reclaim_unclaimed` | `0%`-fee `refundSlipDirect` recovery for unclaimed revocable (`cancelLockedUntil == 0`) DM slips, held payout slips included (found by claim signer). |
 | `cryptoslip_withdraw_referrals` | Claims `0.25%` (`50/50` share) lifetime `referralCredits` on Base Mainnet. |
 
 ## Environment Variables
@@ -56,14 +56,42 @@ CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.3
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CRYPTOSLIP_URL` | *(required for PocketSlip)* | `#startapp=slip_...` pocket-funds URL; rotated on boot via `Keep` (`0%` fee). |
-| `CRYPTOSLIP_OPERATOR_KEY` | *(auto-generated & persisted)* | Optional dedicated `0x...` operator recovery key enabling stateless container `Multicall3` lineage recovery when disk state is wiped. |
-| `CRYPTOSLIP_STATE_PATH` | `~/.cryptoslip-mcp/pocket-state.json` | `0600` local file storing rotated local signer & two-slot journal state across restarts. |
+| `CRYPTOSLIP_OPERATOR_KEY` | *(auto-generated & persisted)* | Optional dedicated `0x...` operator recovery key enabling stateless container `Multicall3` lineage recovery when disk state is wiped. **Required** when no state file survives a restart (an empty `CRYPTOSLIP_STATE_PATH`, or a container without a mounted volume). |
+| `CRYPTOSLIP_STATE_PATH` | `~/.cryptoslip-mcp/pocket-state.json` | `0600` local file storing rotated local signer & two-slot journal state across restarts. Empty or only spaces means no disk. A relative path is resolved once, at start; the server writes the absolute path to stderr at boot. |
 | `CRYPTOSLIP_RPC_URL` | `https://mainnet.base.org` | Base Mainnet (`8453`) JSON-RPC endpoint. |
 | `CRYPTOSLIP_MAX_PER_CALL_USD` | `"0.50"` | Maximum USD-equivalent value allowed per single spend call. |
 | `CRYPTOSLIP_MAX_DAILY_USD` | `"5.00"` | Maximum rolling 24-hour USD-equivalent spend limit. |
 | `CRYPTOSLIP_MAX_SPENDS_PER_MIN` | `"3"` | Sliding-window per-minute spend count limit. |
 | `CRYPTOSLIP_ALLOWED_RECIPIENTS` | *(unset)* | Optional comma-separated `0x...` recipient allowlist. |
 | `CRYPTOSLIP_ALLOWED_DOMAINS` | *(unset)* | Optional comma-separated HTTPS hostname allowlist for HTTP `402` endpoints. |
+
+### Where the pocket's keys live
+
+Read this before you run the server in a container or on a host that is thrown away.
+
+- **With `CRYPTOSLIP_OPERATOR_KEY`:** every pocket key is derived from it. The state file is a convenience; if it is lost, the next start finds the pocket again on Base. Back the operator key up like any wallet key.
+- **Without it:** the server makes an operator key at the first start and keeps it, and every rotated pocket key, in the state file. That file is then the only copy. Back it up.
+- **The server asks one question before every step that cannot be undone** (the keep at boot, each split, a payout, a take-back, a referral withdrawal): will the key this step depends on survive a restart? The answer is yes with an operator key, or with a state file whose folder it can write to right now. Otherwise it answers `KEY_PERSISTENCE_REQUIRED`, names both remedies, and sends nothing. The slip is untouched: start again with one of the remedies. (A library user who passes their own `walletClient` is not asked for the steps that wallet signs and pays for; the split of a pocket payment is always asked, because its change key comes from the operator key.)
+- **Containers.** In Docker, Kubernetes or Podman the default path in the home folder is lost when the container is replaced, so it does not count as a place that survives. Set `CRYPTOSLIP_OPERATOR_KEY`, or point `CRYPTOSLIP_STATE_PATH` at a mounted volume. The server cannot detect every throw-away host; on any of them, use the operator key.
+- **A state file that exists but cannot be read** (cut short, not JSON, written by a later release) stops the server with `STATE_FILE_UNREADABLE` and its path. The file is never replaced, because it may hold the only copy of a key. Move it aside or repair it.
+- **Two servers on one new state file:** the one that creates the file first wins, and the other one uses its operator key and its payout journal.
+
+### Payouts, retries and held links
+
+The claim key of a payout slip (`cryptoslip_pay_human`, `cryptoslip_batch_payout`) is random: it is not derived from the operator key, so nothing can rebuild it. An MCP client that times out or is cancelled throws the server's answer away, and a server can stop at any moment. So the payout tools work like this:
+
+- **Before the first transaction is sent**, the key (or code and salt) of every slip of the payout is written to the state file, in `pendingMints`. It stays there, held, until the answer with the links has been handed to an open request, and then for 24 more hours, because an answer can still be lost on its way to the client. A payout whose file write fails sends nothing.
+- **Held links.** A payout that failed after its send (`PAYOUT_INCOMPLETE`), whose request was cancelled, whose receipt did not show every slip (`unmatched` in the answer, or `PAYOUT_UNMATCHED`), or whose server stopped, stays held. `cryptoslip_status` shows `heldPayouts`: how many batches and slips, how old, the total per asset. It never shows a key, a code or a link.
+- **Call again with the same arguments (or the same `idempotencyKey`).** The second call mints nothing and spends nothing. It looks on Base for the slips of the held payout by claim signer and returns their links with `replayed: true`. While the first payout's signed authorisation can still land (about an hour) and its slips are not on Base yet, it answers `PAYOUT_PENDING` with the time after which to call again. After that time, a slip that Base does not show is taken as never minted: it is listed in `notMinted` (batch), or the call goes ahead as a new payout. Its key is not deleted, in case the node was wrong or behind: it stays in the state file for 30 days, and `cryptoslip_status` counts it in `heldPayouts.notFoundSlips`.
+- **`idempotencyKey`** (optional, 1 to 64 letters, digits, `.`, `_`, `:` and `-`): one key per intended payout. A payout whose answer was delivered is repeated (same links, nothing paid) only for the same key, for 24 hours; the same key with other arguments is refused with `IDEMPOTENCY_KEY_REUSED`. Without a key, the same arguments after a delivered answer are a second payout, as you would expect.
+- **One payout at a time** per operator wallet: a second call waits for the first, so a retry that arrives while the first call is still minting gets the first call's links.
+- **Progress.** A client that sends a progress token gets `notifications/progress` while a payout runs, so a client that resets its timeout on progress does not give up on a slow batch.
+- **Taking back.** `cryptoslip_reclaim_unclaimed` also finds held revocable payout slips whose ids were never recorded, and takes them back. A `No take-back` slip can never be taken back: its link is the only way to the money, which is why its key is kept.
+- **No state file.** With `CRYPTOSLIP_STATE_PATH` empty (or the default path inside a container), the server refuses a `noTakeBack` payout with `KEY_PERSISTENCE_REQUIRED` and sends nothing, even with an operator key: a cancelled request would leave that slip's key nowhere. Revocable payouts still work; their held keys live in memory until the server stops.
+- **The state file holds payout keys** while they are held, for 24 hours after delivery (with or without an `idempotencyKey`), and for 30 days after a scan did not find their slip. Keep it `0600` and back it up like the operator key.
+- **Two servers on one state file** are not supported: both spend the same pocket and can collide on chain. Each write of the file still takes a lock file beside it (`<state file>.lock`; one older than 30 seconds is taken over, with a line on stderr) and keeps the payout journal entries the other server wrote, so neither drops the other's payout keys. A write that waits about three seconds for the lock in vain fails with `STATE_FILE_BUSY`; a payout then sends nothing.
+- **Public hashes in tool answers and errors:** Tool results, tool errors (`SPLIT_CONFIRMATION_PENDING`, `PAYOUT_INCOMPLETE`, `PaymasterPendingError`, reverts, receipt timeouts), and startup stderr lines preserve the exact public `txHash`, `txHashes`, and `userOpHash` values returned by Base or the transport (and caller-supplied 64-hex order references) so you can look up or verify settlement on chain. Private keys, claim links, claim codes, and salts that the tool is not meant to hand out remain scrubbed even when standing next to a public hash.
+
 
 ## OpenClaw / Skill Manifest
 

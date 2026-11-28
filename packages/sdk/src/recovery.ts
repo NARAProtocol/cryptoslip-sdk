@@ -50,8 +50,11 @@ import {
 } from './constants.js';
 import type { BaseCompatiblePublicClient } from './paymaster.js';
 import {
+  ALL_CHILD_SLIP_OP_TAGS,
+  deriveChildSlipKey,
   deriveKeptSlipHopKey,
   deriveKeptSlipKey,
+  deriveKeptSlipNonceKey,
   deriveSplitChangeSlipKey,
   MAX_KEPT_SLIP_HOPS,
 } from './permits.js';
@@ -71,6 +74,7 @@ export interface RawVaultSlipSummary {
   readonly creator: Address;
   readonly claimSigner: Address;
   readonly status: SlipStatusCode;
+  readonly nonce?: bigint;
 }
 
 export interface RecoveredPocketSlipMatch {
@@ -313,6 +317,42 @@ export async function scanPocketSlipsFromChain(params: {
     const idStr = row.slipId.toString();
     const signerLower = row.claimSigner.toLowerCase();
 
+    // 0. Check Option C O(1) nonce-bound kept keys (`kept-hop-key/v2`) on `row.slipId`
+    const checkedNonces = new Set<number>();
+    const tryNonce = (n: number): RecoveredPocketSlipMatch | null => {
+      if (!Number.isSafeInteger(n) || n < 0 || checkedNonces.has(n)) return null;
+      checkedNonces.add(n);
+      const pk = deriveKeptSlipNonceKey(masterPk, vault, idStr, n);
+      const addr = addrOf(pk);
+      if (addr.toLowerCase() === signerLower) {
+        return {
+          slipId: idStr,
+          vault,
+          asset: row.asset,
+          amountUnits: row.amount,
+          claimPrivateKey: pk,
+          claimSigner: addr,
+          kind: 'kept',
+          sourceParentId: idStr,
+          hop: n,
+        };
+      }
+      return null;
+    };
+    if (row.nonce !== undefined) {
+      const exactN = Number(row.nonce);
+      if (Number.isSafeInteger(exactN) && exactN >= 0) {
+        for (const cand of [exactN - 1, exactN, exactN + 1]) {
+          const hit = tryNonce(cand);
+          if (hit) return hit;
+        }
+      }
+    }
+    for (let n = 0; n < MAX_KEPT_SLIP_HOPS + 4; n++) {
+      const hit = tryNonce(n);
+      if (hit) return hit;
+    }
+
     // 1. Check in-place hops (0..4) on `row.slipId` — O(1)
     for (let hop = 0; hop < MAX_KEPT_SLIP_HOPS; hop++) {
       const pk = deriveKeptSlipHopKey(masterPk, vault, idStr, hop);
@@ -382,6 +422,20 @@ export async function scanPocketSlipsFromChain(params: {
             kind: 'split_change',
             parentId: pStr,
           });
+          if (!isLegacyVault) {
+            for (const opTag of ALL_CHILD_SLIP_OP_TAGS) {
+              for (let outIdx = 0; outIdx <= 1; outIdx++) {
+                const kc = deriveChildSlipKey(masterPk, vault, pStr, opTag, outIdx);
+                const ac = addrOf(kc);
+                childRing.set(ac.toLowerCase(), {
+                  pk: kc,
+                  addr: ac,
+                  kind: 'split_change',
+                  parentId: pStr,
+                });
+              }
+            }
+          }
         }
         ringMin = ringMin > 0 ? Math.min(ringMin, boundedStart) : boundedStart;
         ringMax = Math.max(ringMax, boundedEnd);
@@ -469,6 +523,92 @@ export async function scanPocketSlipsFromChain(params: {
     }
   }
 
+  // High-nonce (`nonce >= 9`) O(1) recovery pass for V3.2/V3.3 active slips still unmatched
+  if (!isLegacyVault && unmatchedRows.length > 0 && !(stopOnFirstMatch && matches.length > 0)) {
+    try {
+      const nonceCalls = unmatchedRows.map((r) => ({
+        target: vAddr,
+        allowFailure: true,
+        callData: encodeFunctionData({
+          abi: CRYPTO_SLIP_VAULT_V32_ABI,
+          functionName: 'nonces',
+          args: [r.slipId],
+        }),
+      }));
+      let noncesList: Array<bigint | undefined>;
+      try {
+        const res = await publicClient.readContract({
+          address: MULTICALL3_ADDRESS,
+          abi: MULTICALL3_AGGREGATE3_VIEW_ABI,
+          functionName: 'aggregate3',
+          args: [nonceCalls],
+        });
+        noncesList = unmatchedRows.map((_r, i) => {
+          const entry = res[i];
+          if (!entry?.success || !entry.returnData || entry.returnData === '0x') return undefined;
+          try {
+            const dec = decodeFunctionResult({
+              abi: CRYPTO_SLIP_VAULT_V32_ABI,
+              functionName: 'nonces',
+              data: entry.returnData,
+            });
+            return typeof dec === 'bigint' ? dec : BigInt(dec as number | string);
+          } catch {
+            return undefined;
+          }
+        });
+      } catch {
+        noncesList = await Promise.all(
+          unmatchedRows.map(async (r) => {
+            try {
+              const raw = await publicClient.readContract({
+                address: vAddr,
+                abi: CRYPTO_SLIP_VAULT_V32_ABI,
+                functionName: 'nonces',
+                args: [r.slipId],
+              });
+              return typeof raw === 'bigint' ? raw : BigInt(raw as number | string);
+            } catch {
+              return undefined;
+            }
+          }),
+        );
+      }
+      for (let i = unmatchedRows.length - 1; i >= 0; i--) {
+        const row = unmatchedRows[i];
+        const liveNonce = noncesList[i];
+        if (!row || liveNonce === undefined || liveNonce < BigInt(MAX_KEPT_SLIP_HOPS + 4)) continue;
+        const exactN = Number(liveNonce);
+        if (!Number.isSafeInteger(exactN) || exactN < 0) continue;
+        const idStr = row.slipId.toString();
+        const signerLower = row.claimSigner.toLowerCase();
+        for (const cand of [exactN - 1, exactN, exactN + 1]) {
+          if (cand < 0) continue;
+          const pk = deriveKeptSlipNonceKey(masterPk, vault, idStr, cand);
+          const addr = addrOf(pk);
+          if (addr.toLowerCase() === signerLower) {
+            unmatchedRows.splice(i, 1);
+            matches.push({
+              slipId: idStr,
+              vault,
+              asset: row.asset,
+              amountUnits: row.amount,
+              claimPrivateKey: pk,
+              claimSigner: addr,
+              kind: 'kept',
+              sourceParentId: idStr,
+              hop: cand,
+            });
+            if (stopOnFirstMatch) return matches;
+            break;
+          }
+        }
+      }
+    } catch {
+      // best-effort high-nonce recovery
+    }
+  }
+
   // If lineageRootSlipId was set across a >10k gap and still unmatched, check lineageRootSlipId..ringMin-1 bounded
   if (
     matches.length === 0 &&
@@ -486,6 +626,20 @@ export async function scanPocketSlipsFromChain(params: {
         const ks = deriveSplitChangeSlipKey(masterPk, vault, pStr);
         const as = addrOf(ks);
         childRing.set(as.toLowerCase(), { pk: ks, addr: as, kind: 'split_change', parentId: pStr });
+        if (!isLegacyVault) {
+          for (const opTag of ALL_CHILD_SLIP_OP_TAGS) {
+            for (let outIdx = 0; outIdx <= 1; outIdx++) {
+              const kc = deriveChildSlipKey(masterPk, vault, pStr, opTag, outIdx);
+              const ac = addrOf(kc);
+              childRing.set(ac.toLowerCase(), {
+                pk: kc,
+                addr: ac,
+                kind: 'split_change',
+                parentId: pStr,
+              });
+            }
+          }
+        }
       }
       for (const prevRow of unmatchedRows) {
         const hit = childRing.get(prevRow.claimSigner.toLowerCase());

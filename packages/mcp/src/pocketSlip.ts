@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,9 +21,11 @@ import {
 import { base } from 'viem/chains';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
+  BatchPayoutIncompleteError,
   BoundedAgentPolicy,
   CANONICAL_VAULT_V33_ADDRESS,
   CIRCLE_TOKEN_PAYMASTER_V08_ADDRESS,
+  CRYPTO_SLIP_VAULT_V32_ABI,
   ERC20_PERMIT_EIP3009_ABI,
   ISSUE_VAULT,
   MIN_CIRCLE_PAYMASTER_USDC_UNITS,
@@ -34,8 +37,10 @@ import {
   createSignedPaymentReceipt,
   createSlipSignerFromKey,
   decimalsForAsset,
+  encodeSlipUrl,
   estimateUsdMicro,
   executeBatchPayoutSlips,
+  exportMintedSlipsCsv,
   findActiveSlipByClaimSigner,
   formatReceiptCsvRow,
   fromViemWalletClient,
@@ -53,17 +58,20 @@ import {
   scanPocketSlipsFromChain,
   scanReclaimableSlips,
   splitAndPay,
+  vaultAddress,
   verifyPaymentReceiptOnChain,
   withdrawReferralCredits,
   type AnyAssetSymbol,
   type BaseCompatiblePublicClient,
   type BaseCompatibleWalletClient,
+  type BatchPayoutExecutionResult,
   type BoundedAgentPolicyConfig,
   type CreateSignedPaymentReceiptInput,
   type MintedPayoutSlipRecord,
   type PaymentReceiptBundleV1,
   type PayoutSlipItemInput,
   type PolicySnapshot,
+  type PreparedBatchPayout,
   type ReceiptVerificationPublicClient,
   type SdkAssetSymbol,
   type SharedTransportExecutionOptions,
@@ -75,11 +83,177 @@ const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e
 
 export class PocketSlipError extends Error {
   readonly code?: string;
-  constructor(message: string, code?: string) {
+  readonly txHash?: Hex;
+  readonly txHashes?: readonly Hex[];
+  readonly userOpHash?: Hex;
+  constructor(
+    message: string,
+    code?: string,
+    meta?: { txHash?: Hex; txHashes?: readonly Hex[]; userOpHash?: Hex },
+  ) {
     super(message);
     this.name = 'PocketSlipError';
     if (code) this.code = code;
+    if (meta?.txHash) {
+      Object.defineProperty(this, 'txHash', { value: meta.txHash, enumerable: false, configurable: true });
+    }
+    if (meta?.txHashes && meta.txHashes.length > 0) {
+      Object.defineProperty(this, 'txHashes', { value: [...meta.txHashes], enumerable: false, configurable: true });
+    }
+    if (meta?.userOpHash) {
+      Object.defineProperty(this, 'userOpHash', { value: meta.userOpHash, enumerable: false, configurable: true });
+    }
   }
+}
+
+const PUBLIC_HEX_64_TOKEN_RE = /(?<![0-9a-fA-F])(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])/g;
+
+/**
+ * Extracts exact 64-hex tokens from caller-supplied public strings (e.g. receipt orderId,
+ * merchantLabel, batch note/recipientRef) or already-verified public receipt/tx digests.
+ * Callers MUST NEVER pass values read from the state file, environment variables, or key derivation.
+ */
+export function extractCallerPublicHexTokens(
+  values: ReadonlyArray<string | undefined | null>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const v of values) {
+    if (typeof v !== 'string') continue;
+    for (const m of v.matchAll(PUBLIC_HEX_64_TOKEN_RE)) {
+      const norm = m[0].replace(/^0x/i, '').toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(m[0]);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts public on-chain / transport 64-hex hashes (`txHash`, `txHashes`, `userOpHash`,
+ * receipt `transactionHash`, `completedBatches[].txHash`, viem tx `hash`) from an Error chain.
+ * Never reads private keys, claim keys, prepared slips, state files, or environment variables.
+ */
+export function extractErrorPublicHashes(err: unknown): {
+  publicHexValues: string[];
+  txHash?: Hex;
+  txHashes?: Hex[];
+  userOpHash?: Hex;
+} {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const txHashesList: Hex[] = [];
+  const seenTx = new Set<string>();
+  let firstTxHash: Hex | undefined;
+  let firstUserOpHash: Hex | undefined;
+
+  const addHex = (val: unknown, kind: 'tx' | 'userOp' | 'any'): void => {
+    if (typeof val !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(val)) return;
+    const lower = val.toLowerCase() as Hex;
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      found.push(lower);
+    }
+    if (kind === 'tx' && !seenTx.has(lower)) {
+      seenTx.add(lower);
+      txHashesList.push(lower);
+      if (!firstTxHash) firstTxHash = lower;
+    } else if (kind === 'userOp' && !firstUserOpHash) {
+      firstUserOpHash = lower;
+    }
+  };
+
+  let cur: unknown = err;
+  const visited = new Set<unknown>();
+  for (let depth = 0; depth < 5 && cur && typeof cur === 'object' && !visited.has(cur); depth++) {
+    visited.add(cur);
+    const rec = cur as Record<string, unknown>;
+    addHex(rec.txHash, 'tx');
+    addHex(rec.transactionHash, 'tx');
+    addHex(rec.userOpHash, 'userOp');
+    if (
+      typeof rec.hash === 'string' &&
+      cur instanceof Error &&
+      /Transaction|Receipt|Timeout|Revert/i.test(`${cur.name} ${cur.message}`)
+    ) {
+      addHex(rec.hash, 'tx');
+    }
+    if (Array.isArray(rec.txHashes)) {
+      for (const h of rec.txHashes) addHex(h, 'tx');
+    }
+    if (rec.receipt && typeof rec.receipt === 'object') {
+      addHex((rec.receipt as Record<string, unknown>).transactionHash, 'tx');
+    }
+    if (Array.isArray(rec.receipts)) {
+      for (const r of rec.receipts) {
+        if (r && typeof r === 'object') addHex((r as Record<string, unknown>).transactionHash, 'tx');
+      }
+    }
+    if (Array.isArray(rec.completedBatches)) {
+      for (const b of rec.completedBatches) {
+        if (b && typeof b === 'object') addHex((b as Record<string, unknown>).txHash, 'tx');
+      }
+    }
+    // Known viem / SDK transport error messages that embed a txHash only in Error.message (no property):
+    if (cur instanceof Error && typeof cur.message === 'string') {
+      for (const m of cur.message.matchAll(
+        /Timed out while waiting for transaction with hash "(0x[0-9a-fA-F]{64})" to be confirmed\./g,
+      )) {
+        addHex(m[1], 'tx');
+      }
+      for (const m of cur.message.matchAll(
+        /(?:Batch transaction|Cannot parse minted slips from reverted transaction) (0x[0-9a-fA-F]{64})(?: reverted on Base)?\./g,
+      )) {
+        addHex(m[1], 'tx');
+      }
+    }
+    cur = rec.cause;
+  }
+
+  return {
+    publicHexValues: found,
+    ...(firstTxHash ? { txHash: firstTxHash } : {}),
+    ...(txHashesList.length > 0 ? { txHashes: txHashesList } : {}),
+    ...(firstUserOpHash ? { userOpHash: firstUserOpHash } : {}),
+  };
+}
+
+/**
+ * Formats an error message for MCP responses and stderr lines: keeps public transport/chain hashes
+ * (`txHash`, `txHashes`, `userOpHash`) visible and appends missing ones while still scrubbing every
+ * private key, claim code, salt, or link form.
+ */
+export function formatRedactedErrorMessage(err: unknown): {
+  message: string;
+  txHash?: Hex;
+  txHashes?: Hex[];
+  userOpHash?: Hex;
+} {
+  const { publicHexValues, txHash, txHashes, userOpHash } = extractErrorPublicHashes(err);
+  let rawMessage = err instanceof Error ? err.message : String(err);
+  if (userOpHash && !rawMessage.toLowerCase().includes(userOpHash)) {
+    rawMessage = `${rawMessage} (userOpHash: ${userOpHash})`;
+  }
+  if (txHashes && txHashes.length > 1) {
+    const missing = txHashes.filter((h) => !rawMessage.toLowerCase().includes(h));
+    if (missing.length > 0) {
+      rawMessage = `${rawMessage} (txHashes: ${missing.join(', ')})`;
+    }
+  } else if (txHash && !rawMessage.toLowerCase().includes(txHash)) {
+    rawMessage = `${rawMessage} (txHash: ${txHash})`;
+  }
+  const message = redactSecretsFromToolOutput(
+    rawMessage,
+    publicHexValues.length > 0 ? { publicHexValues } : undefined,
+  );
+  return {
+    message,
+    ...(txHash ? { txHash } : {}),
+    ...(txHashes && txHashes.length > 0 ? { txHashes } : {}),
+    ...(userOpHash ? { userOpHash } : {}),
+  };
 }
 
 export interface PocketSlipPendingTransition {
@@ -91,6 +265,64 @@ export interface PocketSlipPendingTransition {
   candidateSigner: Address;
   expectedChangeUnits?: string;
   recordedAt: string;
+}
+
+/** The two payout tools whose slips are journaled in `pendingMints`. */
+export type PocketSlipPayoutTool = 'cryptoslip_pay_human' | 'cryptoslip_batch_payout';
+
+/**
+ * One payout slip in the mint journal (`pendingMints` of the state file). It is written before the transaction that
+ * mints the slip is sent, and it holds the slip's secret (claim key, or code and salt), so the slip can always be
+ * claimed or taken back. `held`: sent or possibly sent, and its link is not known to have reached the client.
+ * `returned`: the link was handed back while the request was still open.
+ */
+export interface PocketSlipPendingMint {
+  tool: PocketSlipPayoutTool;
+  /** Random id shared by every slip of one payout call. */
+  batchId: string;
+  /** `key:<idempotencyKey>` or `args:<hash of the tool name and its normalised arguments>`. */
+  intentKey: string;
+  /** Hash of the tool name and its normalised arguments (the same for an explicit key, to detect a reused key). */
+  argsHash: Hex;
+  explicitIntentKey: boolean;
+  state: 'held' | 'returned';
+  recordedAt: string;
+  returnedAt?: string;
+  index: number;
+  vault: VaultTag;
+  asset: SdkAssetSymbol;
+  /** Gross amount minted, in raw units of `asset`. */
+  amountUnits: string;
+  netClaimUnits: string;
+  humanAmount: number;
+  mode: 'open' | 'code';
+  /** `0` (revocable) or `9999999999` (No take-back). */
+  cancelLockedUntil: string;
+  creator: Address;
+  claimSigner: Address;
+  claimPrivateKey?: Hex;
+  claimCode?: string;
+  codeSalt?: string;
+  note?: string;
+  recipientRef?: string;
+  merchantLabel?: string;
+  /** Unix seconds after which the signed authorisation can no longer land (absent when the executor did not say). */
+  validBefore?: string;
+  slipId?: string;
+  txHash?: Hex;
+  blockNumber?: number;
+  splitTxHash?: Hex;
+  /** The links as the executor built them, once the slip id is known. */
+  url?: string;
+  sovereignUrl?: string;
+  payload?: string;
+  telegramUrl?: string | null;
+  /**
+   * Set when a chain scan after the deadline found no slip for this entry. The entry then no longer blocks a new
+   * payout with the same intent, but it keeps its secret for 30 days: a node that lies or lags must not be able to
+   * make the server throw a key away.
+   */
+  notFoundAt?: string;
 }
 
 export interface PocketSlipPersistedState {
@@ -108,12 +340,302 @@ export interface PocketSlipPersistedState {
   bootRotationTxHash?: Hex;
   updatedAt: string;
   createdRevocableSlipIds: string[];
+  /** The payout mint journal. Absent in files written before it existed, and whenever it is empty. */
+  pendingMints?: PocketSlipPendingMint[];
+}
+
+/** What `cryptoslip_status` says about payout slips whose links are not known to have reached the client. */
+export interface HeldPayoutsSummary {
+  batches: number;
+  slips: number;
+  oldestRecordedAt: string | null;
+  oldestAgeSeconds: number | null;
+  /** Gross raw units per asset. */
+  totalUnitsByAsset: Partial<Record<SdkAssetSymbol, string>>;
+  /**
+   * Payout slips that a chain scan did not find after their deadline. They are not counted above: they no longer
+   * block a new payout. Their keys stay in the state file for 30 days, in case the node was wrong.
+   */
+  notFoundSlips: number;
+}
+
+/**
+ * Set by the MCP server around a payout tool call (`runWithPayoutRequestContext`). The payout reads the request's
+ * abort signal after the mint, to know whether its links can still reach the client, and reports progress.
+ */
+export interface PayoutRequestContext {
+  signal?: AbortSignal;
+  /** Called with short progress messages. They never hold a key, a code or a link. */
+  onProgress?: (message: string) => void;
+}
+
+// A context, not an argument: the payout methods keep their one-argument shape, so a wrapper around them (an
+// integrator's, or a test's) cannot drop the signal.
+const payoutRequestStore = new AsyncLocalStorage<PayoutRequestContext>();
+
+/** Runs `fn` with `context` as the payout request context of every payout it starts. */
+export function runWithPayoutRequestContext<T>(context: PayoutRequestContext, fn: () => Promise<T>): Promise<T> {
+  return payoutRequestStore.run(context, fn);
+}
+
+/** Letters, digits, `.`, `_`, `:` and `-`, 1 to 64 characters. */
+export const PAYOUT_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+
+// A signed authorisation can land up to its validBefore; this margin covers the gap between this clock and Base's.
+const PAYOUT_LANDING_MARGIN_MS = 120_000;
+// Returned batches keep their keys this long, with or without an explicit idempotencyKey: the answer can still be lost
+// between the handler and the client. Only an explicit key replays them.
+const RETURNED_PAYOUT_TTL_MS = 24 * 60 * 60 * 1000;
+// Entries whose slips a chain scan did not find after their deadline keep their keys this long.
+const NOT_FOUND_PAYOUT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// The lock file beside the state file. A lock older than this is taken to belong to a process that stopped.
+const STATE_LOCK_STALE_MS = 30_000;
+// A write waits for another process's lock this long (tries times pause), then fails with STATE_FILE_BUSY.
+const STATE_LOCK_PAUSE_MS = 25;
+const STATE_LOCK_TRIES = 120;
+// When the executor gave no validBefore, assume the SDK default permit lifetime (one hour).
+const DEFAULT_PAYOUT_PERMIT_TTL_MS = 3_600_000;
+// The chain scan by claim signer looks at slips created up to this long before the journal entry.
+const PAYOUT_SCAN_CLOCK_SKEW_SEC = 900;
+const PAYOUT_SCAN_MAX_SLIPS = 50_000;
+const PAYOUT_SCAN_CHUNK = 25;
+
+interface PayoutIntent {
+  key: string;
+  argsHash: Hex;
+  explicit: boolean;
+}
+
+interface PayoutIntentItem {
+  asset: SdkAssetSymbol;
+  amountUnits: bigint;
+  mode: 'open' | 'code';
+  recipientRef?: string;
+  note?: string;
+  noTakeBack: boolean;
+}
+
+/**
+ * The intent of a payout call: the caller's idempotencyKey, or else a hash of the tool name and, for each item in
+ * order, the asset, the amount, the mode, the recipient reference, the note and the take-back setting.
+ */
+function payoutIntentFor(
+  tool: PocketSlipPayoutTool,
+  items: readonly PayoutIntentItem[],
+  idempotencyKey: string | undefined,
+): PayoutIntent {
+  const argsHash = keccak256(
+    stringToHex(
+      JSON.stringify({
+        tool,
+        items: items.map((item) => [
+          item.asset,
+          item.amountUnits.toString(),
+          item.mode,
+          item.recipientRef ?? null,
+          item.note ?? null,
+          item.noTakeBack,
+        ]),
+      }),
+    ),
+  );
+  if (idempotencyKey === undefined) {
+    return { key: `args:${argsHash}`, argsHash, explicit: false };
+  }
+  if (typeof idempotencyKey !== 'string' || !PAYOUT_IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    // The value is not echoed: it is the caller's text, and it failed the check.
+    throw new PocketSlipError(
+      'INVALID_IDEMPOTENCY_KEY: idempotencyKey must be 1 to 64 characters of letters, digits, ".", "_", ":" and "-". Nothing was sent.',
+      'INVALID_IDEMPOTENCY_KEY',
+    );
+  }
+  return { key: `key:${idempotencyKey}`, argsHash, explicit: true };
+}
+
+function nowIso(): string {
+  return new Date(Date.now()).toISOString();
+}
+
+function isPayoutIncomplete(err: unknown): err is BatchPayoutIncompleteError {
+  return (
+    err instanceof BatchPayoutIncompleteError ||
+    (err instanceof Error && err.name === 'BatchPayoutIncompleteError' && 'prepared' in err)
+  );
+}
+
+function pendingMintFromPrepared(
+  base: Pick<PocketSlipPendingMint, 'tool' | 'batchId' | 'intentKey' | 'argsHash' | 'explicitIntentKey' | 'recordedAt'>,
+  slip: PreparedBatchPayout['slips'][number],
+  splitTxHash: Hex | undefined,
+): PocketSlipPendingMint {
+  return {
+    ...base,
+    state: 'held',
+    index: slip.index,
+    vault: slip.vault,
+    asset: slip.asset,
+    amountUnits: slip.grossAmountUnits.toString(),
+    netClaimUnits: slip.guaranteedNetClaimUnits.toString(),
+    humanAmount: slip.humanAmount,
+    mode: slip.mode,
+    cancelLockedUntil: slip.cancelLockedUntil.toString(),
+    creator: slip.creator,
+    claimSigner: slip.claimSigner,
+    ...(slip.claimPrivateKey ? { claimPrivateKey: slip.claimPrivateKey } : {}),
+    ...(slip.claimCode ? { claimCode: slip.claimCode } : {}),
+    ...(slip.codeSalt ? { codeSalt: slip.codeSalt } : {}),
+    ...(slip.note ? { note: slip.note } : {}),
+    ...(slip.recipientRef ? { recipientRef: slip.recipientRef } : {}),
+    ...(slip.merchantLabel ? { merchantLabel: slip.merchantLabel } : {}),
+    // Guarded although the type says it is always there: this also runs after a mint by a custom executor, where a
+    // throw here would lose the links that the mint just made.
+    ...(slip.validBefore !== undefined && slip.validBefore !== null ? { validBefore: String(slip.validBefore) } : {}),
+    ...(splitTxHash ? { splitTxHash } : {}),
+  };
+}
+
+// Used only when an executor minted without calling onBeforeBroadcast and returned no prepared slips: the minted
+// record's link holds the secret, so it is journaled as it is.
+function pendingMintFromMinted(
+  base: Pick<PocketSlipPendingMint, 'tool' | 'batchId' | 'intentKey' | 'argsHash' | 'explicitIntentKey' | 'recordedAt'>,
+  minted: MintedPayoutSlipRecord,
+  splitTxHash: Hex | undefined,
+): PocketSlipPendingMint {
+  const parsed = (() => {
+    try {
+      return parseSlipUrl(minted.url);
+    } catch {
+      return null;
+    }
+  })();
+  return {
+    ...base,
+    state: 'held',
+    index: minted.index,
+    vault: minted.vault,
+    asset: minted.asset,
+    amountUnits: minted.grossAmountUnits,
+    netClaimUnits: minted.guaranteedNetClaimUnits,
+    humanAmount: minted.humanAmount,
+    mode: minted.mode,
+    cancelLockedUntil: String(minted.cancelLockedUntil),
+    creator: minted.creator,
+    claimSigner: minted.claimSigner,
+    ...(parsed?.claimKey ? { claimPrivateKey: parsed.claimKey } : {}),
+    ...(minted.claimCode ? { claimCode: minted.claimCode } : {}),
+    ...(minted.note ? { note: minted.note } : {}),
+    ...(minted.recipientRef ? { recipientRef: minted.recipientRef } : {}),
+    ...(minted.merchantLabel ? { merchantLabel: minted.merchantLabel } : {}),
+    ...(splitTxHash ? { splitTxHash } : {}),
+  };
+}
+
+function applyMintedRecord(entry: PocketSlipPendingMint, minted: MintedPayoutSlipRecord): void {
+  entry.slipId = minted.slipId;
+  entry.txHash = minted.txHash;
+  entry.blockNumber = minted.blockNumber;
+  entry.url = minted.url;
+  entry.sovereignUrl = minted.sovereignUrl;
+  entry.payload = minted.payload;
+  entry.telegramUrl = minted.telegramUrl;
+}
+
+// The shape a state file must have for its journal to be used. Anything else is refused, never dropped: the next
+// write would otherwise destroy the keys it holds.
+function isPendingMintShape(value: unknown): value is PocketSlipPendingMint {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const e = value as Record<string, unknown>;
+  return (
+    (e.tool === 'cryptoslip_pay_human' || e.tool === 'cryptoslip_batch_payout') &&
+    typeof e.batchId === 'string' &&
+    typeof e.intentKey === 'string' &&
+    typeof e.argsHash === 'string' &&
+    (e.state === 'held' || e.state === 'returned') &&
+    typeof e.recordedAt === 'string' &&
+    typeof e.index === 'number' &&
+    typeof e.vault === 'string' &&
+    typeof e.asset === 'string' &&
+    // Read as integers later (status totals, take-back checks): a value that is not one would break those reads.
+    typeof e.amountUnits === 'string' &&
+    /^\d{1,78}$/.test(e.amountUnits) &&
+    typeof e.cancelLockedUntil === 'string' &&
+    /^\d{1,20}$/.test(e.cancelLockedUntil) &&
+    typeof e.claimSigner === 'string' &&
+    isAddress(e.claimSigner) &&
+    typeof e.creator === 'string' &&
+    isAddress(e.creator) &&
+    (e.notFoundAt === undefined || typeof e.notFoundAt === 'string')
+  );
+}
+
+// The id of a journal entry across processes: a batch id is random per call, and an index is unique in its batch.
+function payoutEntryId(entry: Pick<PocketSlipPendingMint, 'batchId' | 'index'>): string {
+  return `${entry.batchId}:${entry.index}`;
+}
+
+const lockPauseCell = new Int32Array(new SharedArrayBuffer(4));
+// The state file is written synchronously everywhere, so the wait for another process's lock is synchronous too.
+function pauseSync(ms: number): void {
+  Atomics.wait(lockPauseCell, 0, 0, ms);
+}
+
+function payHumanDeliveryNotice(mode: 'open' | 'code'): string {
+  return mode === 'code'
+    ? 'Send outboundSlipUrl and the 12-character claimCode over separate channels (or release claimCode upon task verification).'
+    : 'Deliver outboundSlipUrl strictly inside a private DM (Telegram, X DM, or SMS). Never post open # links in public timelines.';
+}
+
+// A failed state write after the mint never costs the caller the links: they are returned with this warning.
+function withPayoutWarning<T extends object>(out: T, problems: ReadonlyArray<string | null>): T {
+  const found = problems.filter((p): p is string => Boolean(p));
+  if (found.length === 0) return out;
+  return {
+    ...out,
+    warning: `These links were minted, but ${found.join('; ')}. Deliver them now. cryptoslip_status may count them as held until a later call records them.`,
+  };
+}
+
+/** What a payout tool returns for one slip in its JSON list. Matches `MintedPayoutSlipRecord` except on a replay. */
+export type PayoutLinkRecord = Omit<MintedPayoutSlipRecord, 'txHash' | 'blockNumber'> & {
+  /** Absent only on a replay of a slip found on Base after a restart (its mint transaction is not known here). */
+  txHash?: Hex;
+  blockNumber?: number;
+};
+
+/** A prepared slip that the receipts did not match to a slip id. Its key stays in the state file. */
+export interface UnmatchedPayoutSlip {
+  index: number;
+  asset: SdkAssetSymbol;
+  amountUnits: string;
+  mode: 'open' | 'code';
+  noTakeBack: boolean;
+  claimSigner: Address;
+  recipientRef?: string;
+  reason: string;
+}
+
+export interface BatchPayoutToolResult {
+  count: number;
+  txHashes: readonly Hex[];
+  outboundLinks?: readonly PayoutLinkRecord[];
+  outboundCsv?: string;
+  /** True when these are the links of an earlier call with the same intent; nothing new was minted or spent. */
+  replayed?: boolean;
+  /** Prepared slips that no receipt matched; their keys stay in the state file (call again to settle them). */
+  unmatched?: UnmatchedPayoutSlip[];
+  /** Indexes of an earlier batch's slips that never landed (only on a replay after the batch's deadline). */
+  notMinted?: number[];
+  warning?: string;
 }
 
 export interface PocketSlipVaultConfig {
   /** `#startapp=slip_...` pocket-money URL (defaults to `process.env.CRYPTOSLIP_URL`). */
   slipUrl?: string;
-  /** Local `0600` JSON file persisting the rotated key across restarts (`null` disables disk I/O). */
+  /**
+   * Local `0600` JSON file persisting the rotated key across restarts (defaults to `process.env.CRYPTOSLIP_STATE_PATH`,
+   * then `~/.cryptoslip-mcp/pocket-state.json`). `null`, `''` or only spaces disables disk I/O. A relative path is
+   * resolved once, against the current folder, when the vault is created.
+   */
   stateFilePath?: string | null;
   /** Base Mainnet JSON-RPC endpoint (defaults to `process.env.CRYPTOSLIP_RPC_URL` or `https://mainnet.base.org`). */
   rpcUrl?: string;
@@ -121,15 +643,27 @@ export interface PocketSlipVaultConfig {
   publicClient?: BaseCompatiblePublicClient;
   /** Optional `viem` WalletClient for direct EOA submission when desired. */
   walletClient?: BaseCompatibleWalletClient;
-  /** Optional local operator key (`0x` + 64 hex); auto-generated and persisted (`0600`) if omitted. */
+  /**
+   * Optional local operator key (`0x` + 64 hex); auto-generated and persisted (`0600`) if omitted. Without it and
+   * without a state file that survives a restart, every step that cannot be undone is refused (KEY_PERSISTENCE_REQUIRED).
+   */
   operatorPrivateKey?: Hex;
+  /**
+   * Whether this process runs in a container, where the default state file in the home folder is lost when the
+   * container is replaced. Defaults to `detectContainerRuntime()`. Pass a value or a function to override it.
+   */
+  isContainer?: boolean | (() => boolean);
   /** Out-of-context policy guard or config. */
   policy?: BoundedAgentPolicy | BoundedAgentPolicyConfig;
   /** Shared per-slip mutex (`V-03`). */
   mutex?: SlipMutex;
   /** Optional transport overrides (`bundlerFetch`, `relayClient`, `directBroadcast`, etc.). */
   transportOverrides?: Partial<SharedTransportExecutionOptions>;
-  /** Optional injectable mint executor for tests or custom relayer pipelines. */
+  /**
+   * Optional injectable mint executor for tests or custom relayer pipelines. It keeps the contract of
+   * `executeBatchPayoutSlips`: call `onBeforeBroadcast` before the first send, and throw `BatchPayoutIncompleteError`
+   * for any failure after a send. Any other error is taken to mean that nothing was sent.
+   */
   customBatchExecutor?: typeof executeBatchPayoutSlips;
 }
 
@@ -163,6 +697,8 @@ export interface PocketSlipStatusSummary {
   activeClaimSigner: Address | null;
   operatorAddress: Address;
   trackedRevocableSlipIds: string[];
+  /** Payout slips whose links are not known to have reached the client. Never a key, a code or a link. */
+  heldPayouts: HeldPayoutsSummary;
   policy: PolicySnapshot;
 }
 
@@ -177,6 +713,11 @@ export interface PayHumanInput {
   grossUpForExitFee?: boolean;
   note?: string;
   recipientLabel?: string;
+  /**
+   * Optional intent key (1 to 64 letters, digits, `.`, `_`, `:` or `-`). A second call with the same key returns the
+   * first payout's link and pays nothing. Without it, a call repeats the first one only while that one's link is held.
+   */
+  idempotencyKey?: string;
 }
 
 export interface PayHumanResult {
@@ -190,9 +731,13 @@ export interface PayHumanResult {
   noTakeBack: boolean;
   outboundSlipUrl: string;
   claimCode?: string;
-  txHash: Hex;
+  /** Absent only on a replay of a slip found on Base after a restart (its mint transaction is not known here). */
+  txHash?: Hex;
   splitTxHash?: Hex;
   deliveryNotice: string;
+  /** True when this is the link of an earlier call with the same intent; nothing new was minted or spent. */
+  replayed?: boolean;
+  warning?: string;
 }
 
 export interface BatchPayoutToolInput {
@@ -207,6 +752,8 @@ export interface BatchPayoutToolInput {
     recipientRef?: string;
   }>;
   format?: 'json' | 'csv' | 'both';
+  /** Optional intent key, as in `PayHumanInput.idempotencyKey`. */
+  idempotencyKey?: string;
 }
 
 export interface PayMerchantOrX402Input {
@@ -230,6 +777,81 @@ function generateRandomSecp256k1Key(): Hex {
     }
   }
   throw new PocketSlipError('Failed to generate valid secp256k1 key.');
+}
+
+/**
+ * True when this process looks like it runs in a container: `/.dockerenv` exists, or `KUBERNETES_SERVICE_HOST` or
+ * `container` (set by Podman and systemd-nspawn) is set. Other throw-away hosts cannot be detected.
+ */
+export function detectContainerRuntime(
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (filePath: string) => boolean = fs.existsSync,
+): boolean {
+  if (env.KUBERNETES_SERVICE_HOST?.trim()) return true;
+  if (env.container?.trim()) return true;
+  try {
+    return fileExists('/.dockerenv');
+  } catch {
+    return false;
+  }
+}
+
+// Empty or blank means "no disk". Anything else is resolved once, so a later change of the current folder
+// (an MCP client that starts the server from another folder) cannot move the file that holds the keys.
+function normalizeStateFilePath(raw: string | null): string | null {
+  if (raw === null || raw.trim() === '') return null;
+  return path.resolve(raw);
+}
+
+function fsErrorCode(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'unknown error';
+}
+
+function stateFileUnreadable(filePath: string, reason: string): PocketSlipError {
+  // The reason is fixed text: never the parser's message, which quotes part of the file (and so of a key).
+  return new PocketSlipError(
+    `STATE_FILE_UNREADABLE: The state file ${filePath} exists but cannot be used: ${reason}. It was left as it is, because it may hold the only copy of a key. Move it aside or repair it, then start again.`,
+    'STATE_FILE_UNREADABLE',
+  );
+}
+
+// Returns null only when the file does not exist. A file that exists and is not a state file of this version
+// throws: replacing it would destroy the keys it may hold.
+function readStateFile(filePath: string): PocketSlipPersistedState | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    const code = fsErrorCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw stateFileUnreadable(filePath, `it could not be read (${code})`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw stateFileUnreadable(filePath, 'it is not valid JSON (it may be empty or cut short)');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw stateFileUnreadable(filePath, 'it does not hold a JSON object');
+  }
+  const record = parsed as { version?: unknown; operatorPrivateKey?: unknown };
+  if (record.version !== 1) {
+    throw stateFileUnreadable(
+      filePath,
+      typeof record.version === 'number' && Number.isSafeInteger(record.version)
+        ? `its version ${record.version} is not known to this release`
+        : 'it has no known version',
+    );
+  }
+  // The constructor has always accepted a stored key with or without `0x` and with surrounding spaces; keep that.
+  const storedKey = typeof record.operatorPrivateKey === 'string' ? record.operatorPrivateKey.trim() : '';
+  const operatorPrivateKey = storedKey.startsWith('0x') ? storedKey : `0x${storedKey}`;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(operatorPrivateKey)) {
+    throw stateFileUnreadable(filePath, 'it holds no valid operator key');
+  }
+  return { ...(parsed as PocketSlipPersistedState), operatorPrivateKey: operatorPrivateKey as Hex };
 }
 
 function parseEnvUsdToMicro(raw: string | undefined, fallbackMicro: bigint): bigint {
@@ -339,7 +961,12 @@ export class PocketSlipVault {
 
   private operatorPrivateKey: Hex;
   private operatorAddress: Address;
-  private readonly hasExplicitOperatorKey: boolean;
+  private hasExplicitOperatorKey: boolean;
+  // Where the operator key came from. Only an explicit key can be derived from again after a restart without disk.
+  private operatorKeySource: 'explicit' | 'state-file' | 'generated';
+  // True when neither the config nor CRYPTOSLIP_STATE_PATH named a state file (the home-folder default is used).
+  private readonly stateFilePathIsDefault: boolean;
+  private readonly containerProbe: () => boolean;
   private originalLineageHash: Hex;
   private activeSlipId: string | null = null;
   private activeVault: VaultTag = ISSUE_VAULT;
@@ -350,16 +977,33 @@ export class PocketSlipVault {
   private bootRotated = false;
   private bootRotationTxHash?: Hex;
   private createdRevocableSlipIds: string[] = [];
+  // The payout mint journal (`pendingMints` of the state file). Without a state file it lives in memory only.
+  private pendingMints: PocketSlipPendingMint[] = [];
+  // What this process has known of the journal and of the tracked revocable ids. On a write, an entry of the file that
+  // this process knew and no longer holds was removed on purpose and is dropped; one it never knew was written by
+  // another process on the same file and is kept.
+  private readonly knownPayoutEntryIds = new Set<string>();
+  private readonly knownRevocableSlipIds = new Set<string>();
   private bootPromise: Promise<BootRotateResult | null> | null = null;
   private initialized = false;
 
   constructor(config: PocketSlipVaultConfig = {}) {
     this.rawSlipUrl = config.slipUrl ?? process.env.CRYPTOSLIP_URL;
-    const defaultStateFile =
-      process.env.CRYPTOSLIP_STATE_PATH ??
-      path.join(os.homedir(), '.cryptoslip-mcp', 'pocket-state.json');
-    this.stateFilePath =
-      config.stateFilePath === undefined ? defaultStateFile : config.stateFilePath;
+    const namedStateFile =
+      config.stateFilePath === undefined ? process.env.CRYPTOSLIP_STATE_PATH : config.stateFilePath;
+    this.stateFilePathIsDefault = namedStateFile === undefined;
+    this.stateFilePath = normalizeStateFilePath(
+      namedStateFile === undefined
+        ? path.join(os.homedir(), '.cryptoslip-mcp', 'pocket-state.json')
+        : namedStateFile,
+    );
+    const isContainer = config.isContainer;
+    this.containerProbe =
+      typeof isContainer === 'function'
+        ? isContainer
+        : typeof isContainer === 'boolean'
+          ? () => isContainer
+          : () => detectContainerRuntime();
 
     const rpcUrl =
       config.rpcUrl ?? process.env.CRYPTOSLIP_RPC_URL ?? 'https://mainnet.base.org';
@@ -385,6 +1029,11 @@ export class PocketSlipVault {
       config.operatorPrivateKey ?? (envOpKeyRaw ? (envOpKeyRaw as Hex) : undefined);
 
     this.hasExplicitOperatorKey = Boolean(explicitOpKey || persisted?.operatorPrivateKey);
+    this.operatorKeySource = explicitOpKey
+      ? 'explicit'
+      : persisted?.operatorPrivateKey
+        ? 'state-file'
+        : 'generated';
 
     const initialOpKey =
       explicitOpKey ??
@@ -409,38 +1058,335 @@ export class PocketSlipVault {
     if (persisted?.createdRevocableSlipIds) {
       this.createdRevocableSlipIds = [...persisted.createdRevocableSlipIds];
     }
+    if (persisted?.pendingMints !== undefined) {
+      if (!Array.isArray(persisted.pendingMints) || !persisted.pendingMints.every(isPendingMintShape)) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its payout journal (pendingMints) is not in a known shape');
+      }
+      this.pendingMints = persisted.pendingMints.map((entry) => ({ ...entry }));
+    }
+    this.rememberJournal();
+  }
+
+  private rememberJournal(): void {
+    for (const entry of this.pendingMints) this.knownPayoutEntryIds.add(payoutEntryId(entry));
+    for (const id of this.createdRevocableSlipIds) this.knownRevocableSlipIds.add(id);
   }
 
   private readPersistedState(): PocketSlipPersistedState | null {
-    if (!this.stateFilePath) return null;
+    if (this.stateFilePath === null) return null;
+    return readStateFile(this.stateFilePath);
+  }
+
+  /**
+   * Writes the state file under its lock file, merged with what the file holds then, so a second process on the same
+   * file never loses a payout key to this write (see `mergeWithStateFile`).
+   */
+  private writePersistedState(state: PocketSlipPersistedState): void {
+    if (this.stateFilePath === null) return;
+    const dir = path.dirname(this.stateFilePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const unlock = this.lockStateFile();
     try {
-      if (!fs.existsSync(this.stateFilePath)) return null;
-      const raw = fs.readFileSync(this.stateFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as PocketSlipPersistedState;
-      if (parsed && parsed.version === 1 && parsed.operatorPrivateKey) {
-        return parsed;
+      // Read under the lock. Never replace a file this release cannot read: it may hold the only copy of an older key.
+      const merged = this.mergeWithStateFile(state, readStateFile(this.stateFilePath));
+      const tmpPath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      let created = false;
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), {
+          encoding: 'utf8',
+          mode: 0o600,
+          flag: 'wx',
+        });
+        created = true;
+        fs.renameSync(tmpPath, this.stateFilePath);
+      } catch (err) {
+        // A failed write must not leave a second copy of every key (the payout journal too) lying next to the file.
+        // A write that failed half way may have created the file, so it is removed in that case as well.
+        if (created || fsErrorCode(err) !== 'EEXIST') {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {
+            // Nothing was created, or it cannot be removed either; the error below is what the caller needs.
+          }
+        }
+        throw err;
       }
-      return null;
-    } catch {
-      return null;
+    } finally {
+      unlock();
     }
   }
 
-  private writePersistedState(state: PocketSlipPersistedState): void {
-    if (!this.stateFilePath) return;
-    const dir = path.dirname(this.stateFilePath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-      flag: 'wx',
-    });
-    fs.renameSync(tmpPath, this.stateFilePath);
+  /**
+   * The state to write, merged with the file as it is now: every payout journal entry of the file that this process
+   * never knew is kept (by entry id), and the tracked revocable slip ids are united. Everything else is this process's
+   * state. This guarantees only that no payout key leaves the journal: two live servers that spend one pocket are
+   * still not supported.
+   */
+  private mergeWithStateFile(
+    state: PocketSlipPersistedState,
+    onDisk: PocketSlipPersistedState | null,
+  ): PocketSlipPersistedState {
+    this.rememberJournal();
+    if (!onDisk) return state;
+    const fileMints: unknown = onDisk.pendingMints;
+    if (fileMints !== undefined && (!Array.isArray(fileMints) || !fileMints.every(isPendingMintShape))) {
+      throw stateFileUnreadable(this.stateFilePath as string, 'its payout journal (pendingMints) is not in a known shape');
+    }
+    const otherMints = ((fileMints as PocketSlipPendingMint[] | undefined) ?? []).filter(
+      (entry) => !this.knownPayoutEntryIds.has(payoutEntryId(entry)),
+    );
+    const fileIds: unknown = onDisk.createdRevocableSlipIds;
+    const otherIds = Array.isArray(fileIds)
+      ? [...new Set(fileIds.filter((id): id is string => typeof id === 'string' && !this.knownRevocableSlipIds.has(id)))]
+      : [];
+    if (otherMints.length === 0 && otherIds.length === 0) return state;
+    return {
+      ...state,
+      createdRevocableSlipIds: [...state.createdRevocableSlipIds, ...otherIds],
+      pendingMints: [...(state.pendingMints ?? []), ...otherMints],
+    };
   }
 
-  private syncStateToDisk(): void {
-    this.writePersistedState({
+  /**
+   * Takes the lock file beside the state file (created with "fail if it exists"), waiting about three seconds for
+   * another process to free it. Returns the function that removes it again. Throws STATE_FILE_BUSY when it stays taken.
+   */
+  private lockStateFile(): () => void {
+    const lockPath = `${this.stateFilePath as string}.lock`;
+    const token = `${process.pid}.${randomBytes(8).toString('hex')}`;
+    let transientDeleteRaces = 0;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.writeFileSync(lockPath, token, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        return () => {
+          try {
+            // Only this write's own lock is removed: one that another process took over is not ours any more.
+            if (fs.readFileSync(lockPath, 'utf8') === token) fs.unlinkSync(lockPath);
+          } catch {
+            // Already gone.
+          }
+        };
+      } catch (err) {
+        const code = fsErrorCode(err);
+        // EEXIST: another process holds it. On Windows NTFS, an unlinkSync in progress returns EPERM/EACCES/EBUSY
+        // (STATUS_DELETE_PENDING) and may finish before existsSync runs; allow a few brief retries before rethrowing.
+        if (code !== 'EEXIST' && !(['EPERM', 'EACCES', 'EBUSY'].includes(code) && fs.existsSync(lockPath))) {
+          if (['EPERM', 'EACCES', 'EBUSY'].includes(code) && ++transientDeleteRaces <= 5) {
+            pauseSync(15);
+            continue;
+          }
+          throw err;
+        }
+        transientDeleteRaces = 0;
+      }
+      if (this.takeOverStaleStateLock(lockPath)) continue;
+      if (attempt >= STATE_LOCK_TRIES) {
+        throw new PocketSlipError(
+          `STATE_FILE_BUSY: Another process holds the lock file ${lockPath} of the state file. Nothing was written. Two servers must not share one state file; if no other server runs, the lock is taken over once it is ${STATE_LOCK_STALE_MS / 1000} seconds old.`,
+          'STATE_FILE_BUSY',
+        );
+      }
+      pauseSync(STATE_LOCK_PAUSE_MS);
+    }
+  }
+
+  /**
+   * Removes a lock file older than 30 seconds (the process that held it is taken to have stopped) and says so on
+   * stderr. Returns true when the caller should try to take the lock again at once.
+   */
+  private takeOverStaleStateLock(lockPath: string): boolean {
+    let ageMs: number;
+    let holder: string;
+    try {
+      ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+      holder = fs.readFileSync(lockPath, 'utf8');
+    } catch (err) {
+      // Freed in the meantime.
+      return fsErrorCode(err) === 'ENOENT';
+    }
+    if (!(ageMs > STATE_LOCK_STALE_MS)) return false;
+
+    // Serialize stale-lock cleanup behind an exclusive takeover guard so two processes cannot move or remove
+    // a fresh lock that another process just acquired, nor resurrect a released lock.
+    const takeoverPath = `${lockPath}.takeover`;
+    const takeoverToken = `${process.pid}.${randomBytes(8).toString('hex')}`;
+    let hasGuard = false;
+    for (let attempt = 0; attempt < 2 && !hasGuard; attempt++) {
+      try {
+        fs.writeFileSync(takeoverPath, takeoverToken, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        hasGuard = true;
+      } catch (err) {
+        if (fsErrorCode(err) !== 'EEXIST') return false;
+        try {
+          const guardAgeMs = Date.now() - fs.statSync(takeoverPath).mtimeMs;
+          if (!(guardAgeMs > STATE_LOCK_STALE_MS)) return false;
+          fs.unlinkSync(takeoverPath);
+        } catch {
+          return false;
+        }
+      }
+    }
+    if (!hasGuard) return false;
+
+    try {
+      let currentAgeMs: number;
+      let currentHolder: string;
+      try {
+        currentAgeMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+        currentHolder = fs.readFileSync(lockPath, 'utf8');
+      } catch (err) {
+        return fsErrorCode(err) === 'ENOENT';
+      }
+      if (!(currentAgeMs > STATE_LOCK_STALE_MS) || currentHolder !== holder) {
+        return false;
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (err) {
+        return fsErrorCode(err) === 'ENOENT';
+      }
+      process.stderr.write(
+        `[@cryptoslip/mcp] ${redactSecretsFromToolOutput(
+          `Took over the lock file ${lockPath} of the state file: it was ${Math.round(currentAgeMs / 1000)} seconds old, so the process that held it is taken to have stopped.`,
+        )}\n`,
+      );
+      return true;
+    } finally {
+      try {
+        if (fs.readFileSync(takeoverPath, 'utf8') === takeoverToken) fs.unlinkSync(takeoverPath);
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  /**
+   * Creates the state file only if no file exists yet. A hard link from a finished temporary file is used, so
+   * another process never sees a half-written file, and the link fails when that process created the file first.
+   */
+  private createStateFileExclusively(state: PocketSlipPersistedState): 'created' | 'exists' {
+    const target = this.stateFilePath as string;
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const body = JSON.stringify(state, null, 2);
+    const tmpPath = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try {
+      fs.linkSync(tmpPath, target);
+      return 'created';
+    } catch (err) {
+      if (fsErrorCode(err) === 'EEXIST') return 'exists';
+      if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EXDEV'].includes(fsErrorCode(err))) throw err;
+      // A file system without hard links: create the file itself with "fail if it exists".
+      try {
+        fs.writeFileSync(target, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        return 'created';
+      } catch (inner) {
+        if (fsErrorCode(inner) === 'EEXIST') return 'exists';
+        throw inner;
+      }
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Best effort: a leftover copy holds the same key as the state file, with the same 0600 mode, in the same folder.
+      }
+    }
+  }
+
+  /**
+   * Puts a generated operator key on disk before anything depends on it. When another process created the state
+   * file first, its operator key is used instead, so two processes never journal under two different keys.
+   */
+  private ensureOperatorKeyOnDisk(): void {
+    if (this.operatorKeySource !== 'generated' || this.stateFilePath === null) return;
+    fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true, mode: 0o700 });
+    const unlock = this.lockStateFile();
+    try {
+      if (this.createStateFileExclusively(this.buildPersistedState()) === 'created') {
+        // hasExplicitOperatorKey stays false here: a key made a moment ago owns nothing on chain, so a chain scan
+        // with it would find nothing. After a restart the key is read from the file, and the scan runs.
+        this.operatorKeySource = 'state-file';
+        return;
+      }
+      const winner = this.readPersistedState();
+      if (!winner) {
+        throw new PocketSlipError(`The state file ${this.stateFilePath} appeared and vanished while it was being created.`);
+      }
+      // Checked before anything is adopted, as the constructor checks it: a journal in an unknown shape is refused.
+      const winnerMints: unknown = winner.pendingMints;
+      if (winnerMints !== undefined && (!Array.isArray(winnerMints) || !winnerMints.every(isPendingMintShape))) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its payout journal (pendingMints) is not in a known shape');
+      }
+      this.operatorPrivateKey = winner.operatorPrivateKey;
+      if (!this.walletClient?.account) {
+        this.operatorAddress = getAddress(privateKeyToAccount(this.operatorPrivateKey).address);
+      }
+      this.operatorKeySource = 'state-file';
+      // The winner may already have kept or split the pocket under its key, so the chain scan must be allowed to look.
+      this.hasExplicitOperatorKey = true;
+      this.originalLineageHash = winner.originalLineageHash ?? this.originalLineageHash;
+      this.pendingTransition = winner.pendingTransition;
+      this.createdRevocableSlipIds = [...(winner.createdRevocableSlipIds ?? [])];
+      // The winner's payout journal too: its held keys are this pocket's, and a retry here must find them.
+      const mine = new Set(this.pendingMints.map(payoutEntryId));
+      for (const entry of (winnerMints as PocketSlipPendingMint[] | undefined) ?? []) {
+        if (!mine.has(payoutEntryId(entry))) this.pendingMints.push({ ...entry });
+      }
+      this.rememberJournal();
+    } finally {
+      unlock();
+    }
+  }
+
+  /** Proves that a file can be created next to the state file right now. Returns null on success or a plain reason. */
+  private probeStateDirWritable(): string | null {
+    if (this.stateFilePath === null) return 'no state file is in use';
+    const probePath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.probe`;
+    try {
+      fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(probePath, 'probe', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.unlinkSync(probePath);
+      return null;
+    } catch (err) {
+      return `a test write next to the state file ${this.stateFilePath} failed (${fsErrorCode(err)})`;
+    }
+  }
+
+  /**
+   * The one question asked before every step that cannot be undone: will the key this step depends on survive a
+   * restart? Returns null when it will, or the reason why it will not.
+   */
+  private keyPersistenceProblem(): string | null {
+    if (this.operatorKeySource === 'explicit') return null;
+    if (this.stateFilePath === null) {
+      return 'no state file is in use (CRYPTOSLIP_STATE_PATH is empty, or stateFilePath is null or empty)';
+    }
+    if (this.stateFilePathIsDefault && this.containerProbe()) {
+      return `this process runs in a container and the state file is the default one in the home folder (${this.stateFilePath}), which is lost when the container is replaced; if that folder is a mounted volume, name the file in CRYPTOSLIP_STATE_PATH`;
+    }
+    try {
+      this.ensureOperatorKeyOnDisk();
+    } catch (err) {
+      if (err instanceof PocketSlipError && (err.code === 'STATE_FILE_UNREADABLE' || err.code === 'STATE_FILE_BUSY')) {
+        throw err;
+      }
+      return `a test write next to the state file ${this.stateFilePath} failed (${fsErrorCode(err)})`;
+    }
+    return this.probeStateDirWritable();
+  }
+
+  /** Refuses with KEY_PERSISTENCE_REQUIRED, before anything is signed or sent, when the key would not survive. */
+  private assertKeyWillSurvive(step: string): void {
+    const problem = this.keyPersistenceProblem();
+    if (problem === null) return;
+    throw new PocketSlipError(
+      `KEY_PERSISTENCE_REQUIRED: Refusing ${step}: the key it depends on would not survive a restart, because ${problem}. Nothing was sent. Set CRYPTOSLIP_OPERATOR_KEY (operatorPrivateKey) so the keys can be derived again after a restart, or set CRYPTOSLIP_STATE_PATH (stateFilePath) to a file on storage that survives a restart (in a container: a mounted volume).`,
+      'KEY_PERSISTENCE_REQUIRED',
+    );
+  }
+
+  private buildPersistedState(): PocketSlipPersistedState {
+    return {
       version: 1,
       originalLineageHash: this.originalLineageHash,
       activeSlipId: this.activeSlipId,
@@ -455,7 +1401,554 @@ export class PocketSlipVault {
       ...(this.bootRotationTxHash ? { bootRotationTxHash: this.bootRotationTxHash } : {}),
       updatedAt: new Date().toISOString(),
       createdRevocableSlipIds: this.createdRevocableSlipIds,
+      // Only written when it holds something, so a pocket that never paid out keeps the old file shape.
+      ...(this.pendingMints.length > 0 ? { pendingMints: this.pendingMints } : {}),
+    };
+  }
+
+  private syncStateToDisk(): void {
+    this.writePersistedState(this.buildPersistedState());
+  }
+
+  /** Writes the state file. Returns null, or a warning without any key when the write failed. */
+  private trySyncStateToDisk(): string | null {
+    try {
+      this.syncStateToDisk();
+      return null;
+    } catch (err) {
+      return `the state file could not be updated (${err instanceof PocketSlipError && err.code ? err.code : fsErrorCode(err)})`;
+    }
+  }
+
+  private reportPayoutProgress(message: string): void {
+    const onProgress = payoutRequestStore.getStore()?.onProgress;
+    if (!onProgress) return;
+    try {
+      onProgress(redactSecretsFromToolOutput(message));
+    } catch {
+      // Progress is a courtesy to the client; it never stops a payout.
+    }
+  }
+
+  // The payout journal survives a restart only in a state file that is in use and not lost with a container.
+  private payoutJournalIsDurable(): boolean {
+    return this.stateFilePath !== null && !(this.stateFilePathIsDefault && this.containerProbe());
+  }
+
+  /**
+   * An MCP request can be cancelled at any time, and then its answer is thrown away. A No take-back slip whose link
+   * is lost can be neither claimed nor taken back, so through the server such a payout needs a journal that survives
+   * a restart. A library caller gets the links back from the call itself.
+   */
+  private assertPayoutJournalCanHold(step: string, hasNoTakeBack: boolean): void {
+    if (!hasNoTakeBack || !payoutRequestStore.getStore()) return;
+    let why: string | null = null;
+    if (!this.payoutJournalIsDurable()) {
+      why =
+        this.stateFilePath === null
+          ? 'no state file is in use'
+          : 'the state file is the default one in the home folder of a container, which is lost when the container is replaced';
+    } else {
+      why = this.probeStateDirWritable();
+    }
+    if (why === null) return;
+    throw new PocketSlipError(
+      `KEY_PERSISTENCE_REQUIRED: Refusing ${step}: if the request is cancelled, the key of a No take-back slip must be kept in a state file that survives a restart, and ${why}. Nothing was sent. Set CRYPTOSLIP_STATE_PATH (stateFilePath) to a file on storage that survives a restart, or pay with noTakeBack false (a revocable slip can be taken back).`,
+      'KEY_PERSISTENCE_REQUIRED',
+    );
+  }
+
+  private assertPayoutRequestOpen(): void {
+    if (payoutRequestStore.getStore()?.signal?.aborted) {
+      throw new PocketSlipError(
+        'PAYOUT_CANCELLED: The request was cancelled before anything was sent. Nothing was sent.',
+        'PAYOUT_CANCELLED',
+      );
+    }
+  }
+
+  // One payout at a time per operator wallet: two mints would read the same token nonce, and a retry must see the
+  // journal of the call it repeats.
+  private runPayoutExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.mutex.runExclusive(`payout:${this.operatorAddress.toLowerCase()}`, fn);
+  }
+
+  private payoutBatch(batchId: string): PocketSlipPendingMint[] {
+    return this.pendingMints.filter((e) => e.batchId === batchId).sort((a, b) => a.index - b.index);
+  }
+
+  private dropPayoutEntries(keep: (entry: PocketSlipPendingMint) => boolean): boolean {
+    const before = this.pendingMints.length;
+    this.pendingMints = this.pendingMints.filter(keep);
+    return this.pendingMints.length !== before;
+  }
+
+  // The entries of a batch that still count for its intent: not those a chain scan did not find after the deadline.
+  private livePayoutBatch(batchId: string): PocketSlipPendingMint[] {
+    return this.payoutBatch(batchId).filter((e) => e.notFoundAt === undefined);
+  }
+
+  /**
+   * Removes a returned batch 24 hours after it was returned, with or without an explicit key, and an entry that a
+   * chain scan did not find 30 days after that scan. Held entries stay. A time that cannot be read keeps the entry.
+   */
+  private prunePendingMints(): void {
+    const now = Date.now();
+    const expired = new Set<string>();
+    for (const batchId of new Set(this.pendingMints.map((e) => e.batchId))) {
+      for (const e of this.payoutBatch(batchId)) {
+        if (e.notFoundAt !== undefined && Date.parse(e.notFoundAt) + NOT_FOUND_PAYOUT_TTL_MS <= now) {
+          expired.add(payoutEntryId(e));
+        }
+      }
+      const live = this.livePayoutBatch(batchId);
+      if (live.length === 0 || !live.every((e) => e.state === 'returned')) continue;
+      const lastReturned = Math.max(...live.map((e) => Date.parse(e.returnedAt ?? e.recordedAt)));
+      if (lastReturned + RETURNED_PAYOUT_TTL_MS <= now) {
+        for (const e of live) expired.add(payoutEntryId(e));
+      }
+    }
+    if (expired.size > 0 && this.dropPayoutEntries((e) => !expired.has(payoutEntryId(e)))) {
+      this.trySyncStateToDisk();
+    }
+  }
+
+  private latestLandingTimeMs(batch: readonly PocketSlipPendingMint[]): number {
+    let latest = 0;
+    for (const e of batch) {
+      const until =
+        e.validBefore !== undefined && /^\d{1,15}$/.test(e.validBefore)
+          ? Number(e.validBefore) * 1000
+          : Date.parse(e.recordedAt) + DEFAULT_PAYOUT_PERMIT_TTL_MS;
+      // A record time that cannot be read never lets a second payout through early.
+      latest = Math.max(latest, Number.isFinite(until) ? until : Date.now() + DEFAULT_PAYOUT_PERMIT_TTL_MS);
+    }
+    return latest + PAYOUT_LANDING_MARGIN_MS;
+  }
+
+  /**
+   * Looks on Base for the slips of journal entries whose slip id is not known, by claim signer and creator, newest
+   * first, back to a little before the oldest entry was written. Sets `slipId` on each one found; returns how many.
+   */
+  private async findPayoutSlipsOnChain(entries: readonly PocketSlipPendingMint[]): Promise<number> {
+    let found = 0;
+    const byVault = new Map<VaultTag, PocketSlipPendingMint[]>();
+    for (const e of entries) {
+      if (e.slipId) continue;
+      byVault.set(e.vault, [...(byVault.get(e.vault) ?? []), e]);
+    }
+    for (const [vault, list] of byVault) {
+      const vAddr = vaultAddress(vault);
+      const wanted = new Map<string, PocketSlipPendingMint[]>();
+      for (const e of list) {
+        const k = e.claimSigner.toLowerCase();
+        wanted.set(k, [...(wanted.get(k) ?? []), e]);
+      }
+      const recordedSecs = list.map((e) => Math.floor(Date.parse(e.recordedAt) / 1000)).filter(Number.isFinite);
+      const floorSec = (recordedSecs.length > 0 ? Math.min(...recordedSecs) : 0) - PAYOUT_SCAN_CLOCK_SKEW_SEC;
+      const total = BigInt(
+        (await this.publicClient.readContract({
+          address: vAddr,
+          abi: CRYPTO_SLIP_VAULT_V32_ABI,
+          functionName: 'totalSlips',
+        })) as bigint,
+      );
+      let id = total;
+      let scanned = 0;
+      while (id >= 1n && wanted.size > 0) {
+        if (scanned >= PAYOUT_SCAN_MAX_SLIPS) {
+          // Never conclude "not on Base" from a scan that stopped early.
+          throw new PocketSlipError(
+            `PAYOUT_SETTLE_INCOMPLETE: ${PAYOUT_SCAN_MAX_SLIPS} slips were read on ${vault} without reaching the time of the held payout. Nothing was sent. Its keys stay in the state file.`,
+            'PAYOUT_SETTLE_INCOMPLETE',
+          );
+        }
+        const ids: bigint[] = [];
+        for (let k = 0; k < PAYOUT_SCAN_CHUNK && id >= 1n; k++, id--) ids.push(id);
+        scanned += ids.length;
+        const rows = await Promise.all(
+          ids.map((slipId) =>
+            this.publicClient.readContract({
+              address: vAddr,
+              abi: CRYPTO_SLIP_VAULT_V32_ABI,
+              functionName: 'slips',
+              args: [slipId],
+            }),
+          ),
+        );
+        let reachedOlder = false;
+        rows.forEach((raw, i) => {
+          const row = raw as unknown as readonly unknown[];
+          if (Number(row[6]) === SlipStatus.NONE) return;
+          if (Number(row[2]) < floorSec) reachedOlder = true;
+          const signer = String(row[5]).toLowerCase();
+          const queue = wanted.get(signer);
+          if (!queue) return;
+          const at = queue.findIndex((e) => e.creator.toLowerCase() === String(row[4]).toLowerCase());
+          if (at < 0) return;
+          const [entry] = queue.splice(at, 1);
+          entry!.slipId = ids[i]!.toString();
+          found += 1;
+          if (queue.length === 0) wanted.delete(signer);
+        });
+        if (reachedOlder) break;
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Settles what happened to an earlier payout with the same intent, before anything new is spent. Returns its
+   * entries to replay, or null when a new payout should go ahead. Throws PAYOUT_PENDING while its authorisation can
+   * still land, and IDEMPOTENCY_KEY_REUSED when an explicit key comes back with other arguments.
+   */
+  private async settlePayoutIntent(
+    tool: PocketSlipPayoutTool,
+    intent: PayoutIntent,
+  ): Promise<{ batchId: string; entries: PocketSlipPendingMint[]; notMinted: number[] } | null> {
+    this.prunePendingMints();
+    // Entries that a scan did not find after their deadline no longer block their intent; their keys stay on disk.
+    const matching = this.pendingMints.filter((e) => e.intentKey === intent.key && e.notFoundAt === undefined);
+    if (matching.length === 0) return null;
+    if (matching.some((e) => e.tool !== tool || e.argsHash !== intent.argsHash)) {
+      throw new PocketSlipError(
+        'IDEMPOTENCY_KEY_REUSED: This idempotencyKey belongs to another payout (another tool or other arguments) from the last 24 hours. Nothing was sent. Use a new key for a new payout.',
+        'IDEMPOTENCY_KEY_REUSED',
+      );
+    }
+    // A held batch is settled first. Returned batches of the same intent now stay for 24 hours, and their record time
+    // can equal the held one's: picking a returned batch then would pay the held payout a second time.
+    const heldMatching = matching.filter((e) => e.state === 'held');
+    const newest = (heldMatching.length > 0 ? heldMatching : matching).reduce((a, b) =>
+      Date.parse(b.recordedAt) > Date.parse(a.recordedAt) ? b : a,
+    );
+    const batchId = newest.batchId;
+    const priorNotMinted = this.payoutBatch(batchId)
+      .filter((e) => e.notFoundAt !== undefined)
+      .map((e) => e.index);
+    let batch = this.livePayoutBatch(batchId);
+    if (batch.every((e) => e.state === 'returned')) {
+      // A delivered answer is repeated only for a caller who said "same payout" with a key of their own.
+      return intent.explicit ? { batchId, entries: batch, notMinted: priorNotMinted } : null;
+    }
+    if (batch.some((e) => !e.slipId)) {
+      this.reportPayoutProgress('Checking Base for the slips of an earlier call with the same intent.');
+      if ((await this.findPayoutSlipsOnChain(batch)) > 0) this.trySyncStateToDisk();
+    }
+    const missing = batch.filter((e) => !e.slipId);
+    if (missing.length === 0) return { batchId, entries: batch, notMinted: priorNotMinted };
+
+    const landingDeadlineMs = this.latestLandingTimeMs(batch);
+    if (Date.now() < landingDeadlineMs) {
+      const retryAfter = new Date(landingDeadlineMs).toISOString();
+      throw new PocketSlipError(
+        `PAYOUT_PENDING: An earlier call with the same intent (started ${newest.recordedAt}) sent a payout, and ${missing.length} of its ${batch.length} slip(s) are not on Base yet. Its signed authorisation can still land until ${retryAfter}. Nothing new was sent and nothing was spent. Call again after ${retryAfter}: you then get its links, or a new payout if it never landed. Its keys are kept ${this.stateFilePath === null ? 'in this process only (no state file is in use)' : 'in the state file'}.`,
+        'PAYOUT_PENDING',
+      );
+    }
+    // The authorisation expired and the scan did not find these slips: most likely never minted. But the scan trusts
+    // the node, so their keys are not deleted: the entries are marked, stop blocking the intent, and stay 30 days.
+    const notMinted = [...new Set([...priorNotMinted, ...missing.map((e) => e.index)])].sort((a, b) => a - b);
+    const notFoundAt = nowIso();
+    for (const e of missing) e.notFoundAt = notFoundAt;
+    this.trySyncStateToDisk();
+    batch = this.livePayoutBatch(batchId);
+    if (batch.length === 0) return null;
+    return { batchId, entries: batch, notMinted };
+  }
+
+  /**
+   * Called when a payout's answer is ready. Its slips become `returned` only while the request that carries the
+   * answer is still open; a cancelled request leaves them `held`, so a retry delivers the same links. Returns a
+   * warning when the state file could not record it.
+   */
+  private finishPayoutDelivery(batchId: string): string | null {
+    if (payoutRequestStore.getStore()?.signal?.aborted) return null;
+    const returnedAt = nowIso();
+    let changed = false;
+    const next = this.pendingMints.map((e) => {
+      if (e.batchId !== batchId || e.state !== 'held' || !e.slipId) return e;
+      changed = true;
+      return { ...e, state: 'returned' as const, returnedAt };
     });
+    // Nothing is removed here, with or without an explicit key: the answer can still be lost between this handler and
+    // the client, so a returned batch keeps its keys for 24 hours (prunePendingMints). Only the replay rule differs.
+    if (!changed) return null;
+    const before = this.pendingMints;
+    this.pendingMints = next;
+    const warning = this.trySyncStateToDisk();
+    if (warning) {
+      // The file still says held. Keep this process in step with it, so a retry here replays like one after a restart.
+      this.pendingMints = before;
+    }
+    return warning;
+  }
+
+  private payoutLinkFor(entry: PocketSlipPendingMint): Pick<
+    MintedPayoutSlipRecord,
+    'url' | 'sovereignUrl' | 'payload' | 'telegramUrl'
+  > {
+    if (entry.url && entry.sovereignUrl && entry.payload !== undefined) {
+      return {
+        url: entry.url,
+        sovereignUrl: entry.sovereignUrl,
+        payload: entry.payload,
+        telegramUrl: entry.telegramUrl ?? null,
+      };
+    }
+    // Built exactly as the SDK builds a minted slip's link (encodePreparedSlipLink), from the journaled secret.
+    const encoded = encodeSlipUrl({
+      id: entry.slipId as string,
+      amount: entry.humanAmount,
+      asset: entry.asset,
+      vault: entry.vault,
+      mode: entry.mode,
+      claimKey: entry.claimPrivateKey,
+      codeSalt: entry.codeSalt,
+      cancelLockedUntil: Number(entry.cancelLockedUntil),
+      note: entry.note,
+    });
+    return {
+      url: encoded.webUrl,
+      sovereignUrl: encoded.sovereignUrl,
+      payload: encoded.payload,
+      telegramUrl: encoded.telegramUrl,
+    };
+  }
+
+  private payoutRecordFor(entry: PocketSlipPendingMint): PayoutLinkRecord {
+    const link = this.payoutLinkFor(entry);
+    return {
+      index: entry.index,
+      slipId: entry.slipId as string,
+      ...(entry.txHash ? { txHash: entry.txHash } : {}),
+      ...(entry.blockNumber !== undefined ? { blockNumber: entry.blockNumber } : {}),
+      vault: entry.vault,
+      vaultAddress: vaultAddress(entry.vault),
+      creator: entry.creator,
+      asset: entry.asset,
+      grossAmountUnits: entry.amountUnits,
+      guaranteedNetClaimUnits: entry.netClaimUnits,
+      humanAmount: entry.humanAmount,
+      mode: entry.mode,
+      cancelLockedUntil: Number(entry.cancelLockedUntil),
+      claimSigner: entry.claimSigner,
+      payload: link.payload,
+      url: link.url,
+      sovereignUrl: link.sovereignUrl,
+      telegramUrl: link.telegramUrl,
+      ...(entry.claimCode ? { claimCode: entry.claimCode } : {}),
+      ...(entry.merchantLabel ? { merchantLabel: entry.merchantLabel } : {}),
+      ...(entry.note ? { note: entry.note } : {}),
+      ...(entry.recipientRef ? { recipientRef: entry.recipientRef } : {}),
+    };
+  }
+
+  private applyMintedToJournal(
+    entries: readonly PocketSlipPendingMint[],
+    minted: readonly MintedPayoutSlipRecord[],
+    prepared: PreparedBatchPayout | null,
+    txHashes: readonly Hex[],
+  ): void {
+    // First the hash of every transaction that got one (sent, maybe not confirmed), then the confirmed slips.
+    if (prepared && Array.isArray(prepared.transactions)) {
+      prepared.transactions.forEach((tx, i) => {
+        const hash = txHashes[i];
+        if (!hash || !Array.isArray(tx?.slipIndices)) return;
+        for (const idx of tx.slipIndices) {
+          const entry = entries.find((e) => e.index === idx);
+          if (entry && !entry.txHash) entry.txHash = hash;
+        }
+      });
+    }
+    for (const m of minted) {
+      const entry = entries.find(
+        (e) => e.index === m.index && e.claimSigner.toLowerCase() === String(m.claimSigner).toLowerCase(),
+      );
+      if (entry) applyMintedRecord(entry, m);
+    }
+  }
+
+  /**
+   * Mints one payout with its keys journaled before the first send (`onBeforeBroadcast`). On success the entries
+   * are `held`, with the slip ids the receipts matched; the caller writes the state file, builds its answer and then
+   * calls `finishPayoutDelivery`. A failure after a send leaves every entry `held` and throws PAYOUT_INCOMPLETE.
+   */
+  private async mintJournaledPayout(params: {
+    tool: PocketSlipPayoutTool;
+    intent: PayoutIntent;
+    items: PayoutSlipItemInput[];
+    splitTxHash?: Hex;
+  }): Promise<{ batchId: string; batchRes: BatchPayoutExecutionResult; entries: PocketSlipPendingMint[] }> {
+    const batchId = randomBytes(8).toString('hex');
+    const base = {
+      tool: params.tool,
+      batchId,
+      intentKey: params.intent.key,
+      argsHash: params.intent.argsHash,
+      explicitIntentKey: params.intent.explicit,
+      recordedAt: nowIso(),
+    };
+    const journal: { entries: PocketSlipPendingMint[] | null } = { entries: null };
+    const journalPrepared = (prepared: PreparedBatchPayout): PocketSlipPendingMint[] => {
+      const entries = prepared.slips.map((slip) => pendingMintFromPrepared(base, slip, params.splitTxHash));
+      this.pendingMints.push(...entries);
+      journal.entries = entries;
+      return entries;
+    };
+
+    const signer = this.walletClient
+      ? fromViemWalletClient(this.walletClient as unknown as WalletClient)
+      : createSlipSignerFromKey(this.operatorPrivateKey);
+
+    let batchRes: BatchPayoutExecutionResult;
+    try {
+      batchRes = await this.customBatchExecutor({
+        publicClient: this.publicClient,
+        ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+        signer,
+        paymasterSignerKey: this.operatorPrivateKey,
+        useCirclePaymaster: !this.walletClient,
+        bundlerUrls: this.transportOverrides.bundlerUrls,
+        bundlerFetch: this.transportOverrides.bundlerFetch,
+        vault: this.activeVault,
+        items: params.items,
+        onStatus: (message: string) => this.reportPayoutProgress(message),
+        onBeforeBroadcast: (prepared: PreparedBatchPayout) => {
+          // The last moment a cancel can be honoured: nothing of the mint is on chain yet. After a funding split it
+          // is not honoured: the split already moved money, and a retry must replay this payout, not split again.
+          if (!params.splitTxHash) this.assertPayoutRequestOpen();
+          journalPrepared(prepared);
+          try {
+            this.syncStateToDisk();
+          } catch (err) {
+            // Throwing here stops the executor before its first send.
+            this.dropPayoutEntries((e) => e.batchId !== batchId);
+            journal.entries = null;
+            throw err;
+          }
+          this.reportPayoutProgress(`Saved the keys of ${prepared.slips.length} payout slip(s); sending.`);
+        },
+      });
+    } catch (err) {
+      if (!isPayoutIncomplete(err)) {
+        // The executor's contract: any other error came before the first send, so these slips do not exist.
+        if (journal.entries && this.dropPayoutEntries((e) => e.batchId !== batchId)) this.trySyncStateToDisk();
+        throw err;
+      }
+      const prepared = err.prepared && Array.isArray(err.prepared.slips) ? err.prepared : null;
+      const entries = journal.entries ?? (prepared ? journalPrepared(prepared) : []);
+      this.applyMintedToJournal(entries, Array.isArray(err.mintedSlips) ? err.mintedSlips : [], prepared, err.txHashes ?? []);
+      const warning = entries.length > 0 ? this.trySyncStateToDisk() : null;
+      const confirmed = entries.filter((e) => e.slipId).length;
+      const kept =
+        warning === null && this.stateFilePath !== null
+          ? 'The key of every slip is kept in the state file.'
+          : `The keys are kept in this process only (${warning ?? 'no state file is in use'}): call again before it stops.`;
+      const causeHashes = extractErrorPublicHashes(err.cause);
+      const sentTxHashes = [
+        ...new Set([
+          ...(Array.isArray(err.txHashes) ? err.txHashes : []),
+          ...(causeHashes.txHashes ?? []),
+        ]),
+      ];
+      throw new PocketSlipError(
+        `PAYOUT_INCOMPLETE: The payout failed after it was sent: ${err.txHashes?.length ?? 0} transaction(s) got a hash and ${confirmed} of ${entries.length} slip(s) are confirmed on Base. ${kept} Call this tool again with the same ${params.intent.explicit ? 'idempotencyKey' : 'arguments'}: it sends nothing new, and returns the links once Base shows the slips. cryptoslip_status shows the held slips.`,
+        'PAYOUT_INCOMPLETE',
+        {
+          ...(sentTxHashes.length > 0 ? { txHashes: sentTxHashes } : {}),
+          ...(causeHashes.userOpHash ? { userOpHash: causeHashes.userOpHash } : {}),
+        },
+      );
+    }
+
+    const minted = Array.isArray(batchRes.mintedSlips) ? batchRes.mintedSlips : [];
+    const prepared =
+      batchRes.prepared && Array.isArray(batchRes.prepared.slips) ? batchRes.prepared : null;
+    let entries = journal.entries;
+    if (!entries) {
+      // An executor that did not call onBeforeBroadcast: journal what it returned, before anything else can fail.
+      if (prepared) {
+        try {
+          entries = journalPrepared(prepared);
+        } catch {
+          // A prepared list in an unexpected shape: the minted records below still carry every link.
+          entries = null;
+        }
+      }
+      if (!entries) {
+        entries = minted.map((m) => pendingMintFromMinted(base, m, params.splitTxHash));
+        this.pendingMints.push(...entries);
+      }
+    }
+    this.applyMintedToJournal(entries, minted, prepared, Array.isArray(batchRes.txHashes) ? batchRes.txHashes : []);
+    return { batchId, batchRes, entries };
+  }
+
+  private unmatchedPayoutSlips(entries: readonly PocketSlipPendingMint[]): UnmatchedPayoutSlip[] {
+    return entries
+      .filter((e) => !e.slipId)
+      .map((e) => ({
+        index: e.index,
+        asset: e.asset,
+        amountUnits: e.amountUnits,
+        mode: e.mode,
+        noTakeBack: BigInt(e.cancelLockedUntil) !== 0n,
+        claimSigner: e.claimSigner,
+        ...(e.recipientRef ? { recipientRef: e.recipientRef } : {}),
+        reason:
+          'slip id not found in the receipt; its key is kept in the state file. Call again with the same idempotencyKey or arguments to settle it.',
+      }));
+  }
+
+  private heldPayoutsSummary(): HeldPayoutsSummary {
+    const held = this.pendingMints.filter((e) => e.state === 'held' && e.notFoundAt === undefined);
+    const notFoundSlips = this.pendingMints.filter((e) => e.notFoundAt !== undefined).length;
+    const totals: Partial<Record<SdkAssetSymbol, bigint>> = {};
+    for (const e of held) {
+      totals[e.asset] = (totals[e.asset] ?? 0n) + BigInt(e.amountUnits);
+    }
+    const times = held.map((e) => Date.parse(e.recordedAt)).filter(Number.isFinite);
+    const oldest = times.length > 0 ? Math.min(...times) : null;
+    const totalUnitsByAsset: Partial<Record<SdkAssetSymbol, string>> = {};
+    for (const [asset, units] of Object.entries(totals)) {
+      totalUnitsByAsset[asset as SdkAssetSymbol] = (units as bigint).toString();
+    }
+    return {
+      batches: new Set(held.map((e) => e.batchId)).size,
+      slips: held.length,
+      oldestRecordedAt: oldest === null ? null : new Date(oldest).toISOString(),
+      oldestAgeSeconds: oldest === null ? null : Math.max(0, Math.floor((Date.now() - oldest) / 1000)),
+      totalUnitsByAsset,
+      notFoundSlips,
+    };
+  }
+
+  /**
+   * Finds the held revocable payout slips of this vault on Base (by claim signer, also when their ids were never
+   * tracked) and returns their ids, so the reclaim scan includes them.
+   */
+  private async locateHeldRevocablePayouts(): Promise<string[]> {
+    // Entries a scan already did not find after their deadline are left out: looking for them again on every reclaim
+    // would push the scan back by up to 30 days. Their keys stay in the state file.
+    const held = this.pendingMints.filter(
+      (e) =>
+        e.state === 'held' && e.notFoundAt === undefined && BigInt(e.cancelLockedUntil) === 0n && e.vault === this.activeVault,
+    );
+    if (held.some((e) => !e.slipId)) {
+      try {
+        if ((await this.findPayoutSlipsOnChain(held)) > 0) this.trySyncStateToDisk();
+      } catch {
+        // Best effort: a scan that cannot finish (a slow node, a very old entry) must not stop the reclaim of the
+        // slips that are known. The entries stay held, and the retry of their payout settles them.
+      }
+    }
+    return held.filter((e) => e.slipId).map((e) => e.slipId as string);
+  }
+
+  // A slip that was taken back needs no journal entry any more: its money is back and its link is dead.
+  private forgetReclaimedPayout(slipId: string, vault: VaultTag): void {
+    this.dropPayoutEntries((e) => !(e.slipId === slipId && e.vault === vault));
   }
 
   /**
@@ -584,6 +2077,15 @@ export class PocketSlipVault {
   }
 
   private async performBootAndRotate(): Promise<BootRotateResult | null> {
+    // Put a generated operator key on disk first, so the address that status shows survives a restart and a second
+    // process on the same file uses this key. A failure here is not fatal: steps that cannot be undone ask again.
+    if (!(this.stateFilePathIsDefault && this.containerProbe())) {
+      try {
+        this.ensureOperatorKeyOnDisk();
+      } catch (err) {
+        if (err instanceof PocketSlipError && err.code === 'STATE_FILE_UNREADABLE') throw err;
+      }
+    }
     const persisted = this.readPersistedState();
     if (persisted) {
       this.activeVault = persisted.vault;
@@ -814,11 +2316,7 @@ export class PocketSlipVault {
 
     // 3. V-01 Mandatory Boot Auto-Keep when slip is unrotated (`nonces == 0`)
     if (initialOnChain.nonce === 0n && !initialOnChain.refundFeeRequired) {
-      if (this.stateFilePath === null && !this.hasExplicitOperatorKey) {
-        throw new PocketSlipError(
-          'KEY_PERSISTENCE_REQUIRED: Refusing irreversible Boot Auto-Keep without a persistent stateFilePath or an explicit operatorPrivateKey / CRYPTOSLIP_OPERATOR_KEY.',
-        );
-      }
+      this.assertKeyWillSurvive('the irreversible Boot Auto-Keep');
 
       const guardedInitialSigner = createPolicyGuardedSigner(
         createSlipSignerFromKey(parsed.claimKey),
@@ -905,7 +2403,15 @@ export class PocketSlipVault {
     };
   }
 
-  private async ensureBooted(): Promise<void> {
+  /**
+   * Boots once. A tool that is about to take a step that cannot be undone names that step, and is then refused with
+   * KEY_PERSISTENCE_REQUIRED, before anything is signed or sent, when the key the step depends on would not survive
+   * a restart.
+   */
+  private async ensureBooted(irreversibleStep?: string): Promise<void> {
+    if (irreversibleStep) {
+      this.assertKeyWillSurvive(irreversibleStep);
+    }
     if (!this.initialized) {
       await this.bootAndRotate();
     }
@@ -916,6 +2422,7 @@ export class PocketSlipVault {
    */
   async getStatus(): Promise<PocketSlipStatusSummary> {
     await this.ensureBooted();
+    this.prunePendingMints();
 
     let balanceUnits = '0';
     let humanBalance = '0';
@@ -952,6 +2459,7 @@ export class PocketSlipVault {
       activeClaimSigner: this.activeClaimSigner ?? null,
       operatorAddress: this.operatorAddress,
       trackedRevocableSlipIds: [...this.createdRevocableSlipIds],
+      heldPayouts: this.heldPayoutsSummary(),
       policy: this.policy.getSnapshot(),
     };
 
@@ -965,7 +2473,7 @@ export class PocketSlipVault {
    * link (or 12-char `scrypt` code) for X/Telegram/SMS human bounties.
    */
   async payHuman(input: PayHumanInput): Promise<PayHumanResult> {
-    await this.ensureBooted();
+    await this.ensureBooted(this.walletClient ? undefined : 'cryptoslip_pay_human (its funding split and its mint use the operator key)');
     this.policy.assertCanEmitOutboundSlipLink();
 
     const asset = normalizeSdkAsset(input.asset ?? this.activeAsset ?? 'USDC');
@@ -979,6 +2487,28 @@ export class PocketSlipVault {
         `Amount ${grossMintUnits.toString()} raw ${asset} is below ${this.activeVault} minimum (${minUnits.toString()}).`,
       );
     }
+
+    const noTakeBack = Boolean(input.noTakeBack);
+    const intent = payoutIntentFor(
+      'cryptoslip_pay_human',
+      [{ asset, amountUnits: grossMintUnits, mode: input.mode ?? 'open', recipientRef: input.recipientLabel, note: input.note, noTakeBack }],
+      input.idempotencyKey,
+    );
+    this.assertPayoutJournalCanHold('cryptoslip_pay_human with noTakeBack', noTakeBack);
+    return this.runPayoutExclusive(() => this.payHumanExclusive(input, asset, grossMintUnits, intent));
+  }
+
+  // The body of payHuman, run under the payout lock of the operator wallet.
+  private async payHumanExclusive(
+    input: PayHumanInput,
+    asset: SdkAssetSymbol,
+    grossMintUnits: bigint,
+    intent: PayoutIntent,
+  ): Promise<PayHumanResult> {
+    this.assertPayoutRequestOpen();
+    // A retry of a payout whose answer was lost gets that payout's link; nothing is split, spent or minted.
+    const replay = await this.settlePayoutIntent('cryptoslip_pay_human', intent);
+    if (replay) return this.deliverPayHumanReplay(replay);
 
     let splitTxHash: Hex | undefined;
     if (this.pendingTransition) {
@@ -1092,8 +2622,9 @@ export class PocketSlipVault {
         const healed = await this.reconcilePendingTransition(undefined, { preserveIfParentStillActive: true });
         if (!healed.promoted) {
           throw new PocketSlipError(
-            'Split broadcast is still awaiting Base confirmation; pendingTransition journal preserved for automatic recovery.',
+            `Split broadcast (${splitTxHash}) is still awaiting Base confirmation; pendingTransition journal preserved for automatic recovery.`,
             'SPLIT_CONFIRMATION_PENDING',
+            { txHash: splitTxHash },
           );
         }
       }
@@ -1106,19 +2637,9 @@ export class PocketSlipVault {
       });
     }
 
-    const signerForMint = this.walletClient
-      ? fromViemWalletClient(this.walletClient as unknown as WalletClient)
-      : createSlipSignerFromKey(this.operatorPrivateKey);
-
-    const batchRes = await this.customBatchExecutor({
-      publicClient: this.publicClient,
-      ...(this.walletClient ? { walletClient: this.walletClient } : {}),
-      signer: signerForMint,
-      paymasterSignerKey: this.operatorPrivateKey,
-      useCirclePaymaster: !this.walletClient,
-      bundlerUrls: this.transportOverrides.bundlerUrls,
-      bundlerFetch: this.transportOverrides.bundlerFetch,
-      vault: this.activeVault,
+    const { batchId, batchRes, entries } = await this.mintJournaledPayout({
+      tool: 'cryptoslip_pay_human',
+      intent,
       items: [
         {
           amount: grossMintUnits,
@@ -1130,17 +2651,36 @@ export class PocketSlipVault {
           recipientRef: input.recipientLabel,
         },
       ],
+      splitTxHash,
     });
 
     const minted = batchRes.mintedSlips[0];
     if (!minted) {
-      throw new PocketSlipError('Batch mint succeeded without returning a minted slip record.');
+      // The slip may exist all the same: its entry stays held, so a retry settles it from the chain.
+      const writeWarning = this.trySyncStateToDisk();
+      const unmatched = this.unmatchedPayoutSlips(entries)[0];
+      const whereKept =
+        this.stateFilePath === null
+          ? ' in this process only (no state file is in use)'
+          : writeWarning
+            ? ` in this process only (${writeWarning})`
+            : ' in the state file';
+      throw new PocketSlipError(
+        `PAYOUT_UNMATCHED: Batch mint succeeded without returning a minted slip record.${
+          unmatched
+            ? ` The slip for claim signer ${unmatched.claimSigner} was not found in the receipt; its key is kept${whereKept}. Call again with the same idempotencyKey or arguments to settle it; nothing new is sent.`
+            : ''
+        }`,
+        'PAYOUT_UNMATCHED',
+        batchRes.txHashes.length > 0 ? { txHashes: batchRes.txHashes } : undefined,
+      );
     }
 
     if (!input.noTakeBack) {
       this.createdRevocableSlipIds.push(minted.slipId);
-      this.syncStateToDisk();
     }
+    // Never lose the links over a failed write: the answer is the copy the operator needs now.
+    const writeWarning = this.trySyncStateToDisk();
 
     const out: PayHumanResult = {
       slipId: minted.slipId,
@@ -1155,29 +2695,55 @@ export class PocketSlipVault {
       ...(minted.claimCode ? { claimCode: minted.claimCode } : {}),
       txHash: minted.txHash,
       ...(splitTxHash ? { splitTxHash } : {}),
-      deliveryNotice:
-        minted.mode === 'code'
-          ? 'Send outboundSlipUrl and the 12-character claimCode over separate channels (or release claimCode upon task verification).'
-          : 'Deliver outboundSlipUrl strictly inside a private DM (Telegram, X DM, or SMS). Never post open # links in public timelines.',
+      deliveryNotice: payHumanDeliveryNotice(minted.mode),
     };
 
-    return this.policy.redactOutput(out, {
+    const redacted = this.policy.redactOutput(out, {
       allowOutboundSlipLink: true,
       outboundFields: ['outboundSlipUrl'],
       allowedPublicHashFields: ['txHash', 'splitTxHash'],
     });
+    // Only now, with the answer built, is the request asked whether it can still carry it.
+    return withPayoutWarning(redacted, [writeWarning, this.finishPayoutDelivery(batchId)]);
+  }
+
+  private deliverPayHumanReplay(replay: { batchId: string; entries: PocketSlipPendingMint[] }): PayHumanResult {
+    const entry = replay.entries[0]!;
+    const link = this.payoutLinkFor(entry);
+    const noTakeBack = BigInt(entry.cancelLockedUntil) !== 0n;
+    if (!noTakeBack && !this.createdRevocableSlipIds.includes(entry.slipId as string)) {
+      // A slip found on Base after a restart was never tracked; track it now so reclaim finds it.
+      this.createdRevocableSlipIds.push(entry.slipId as string);
+    }
+    const out: PayHumanResult = {
+      slipId: entry.slipId as string,
+      vault: entry.vault,
+      asset: entry.asset,
+      humanAmount: entry.humanAmount,
+      grossAmountUnits: entry.amountUnits,
+      guaranteedNetClaimUnits: entry.netClaimUnits,
+      mode: entry.mode,
+      noTakeBack,
+      outboundSlipUrl: link.url,
+      ...(entry.claimCode ? { claimCode: entry.claimCode } : {}),
+      ...(entry.txHash ? { txHash: entry.txHash } : {}),
+      ...(entry.splitTxHash ? { splitTxHash: entry.splitTxHash } : {}),
+      deliveryNotice: payHumanDeliveryNotice(entry.mode),
+      replayed: true,
+    };
+    const redacted = this.policy.redactOutput(out, {
+      allowOutboundSlipLink: true,
+      outboundFields: ['outboundSlipUrl'],
+      allowedPublicHashFields: ['txHash', 'splitTxHash'],
+    });
+    return withPayoutWarning(redacted, [this.finishPayoutDelivery(replay.batchId)]);
   }
 
   /**
    * Tool #3: `cryptoslip_batch_payout` — 1-Tx `Multicall3` batch dispenser (`1..500` items) returning JSON/CSV `#` links.
    */
-  async batchPayout(input: BatchPayoutToolInput): Promise<{
-    count: number;
-    txHashes: readonly Hex[];
-    outboundLinks?: readonly MintedPayoutSlipRecord[];
-    outboundCsv?: string;
-  }> {
-    await this.ensureBooted();
+  async batchPayout(input: BatchPayoutToolInput): Promise<BatchPayoutToolResult> {
+    await this.ensureBooted(this.walletClient ? undefined : 'cryptoslip_batch_payout (its slips are paid from the operator address)');
     this.policy.assertCanEmitOutboundSlipLink();
 
     if (!input.items || input.items.length === 0 || input.items.length > 500) {
@@ -1185,6 +2751,7 @@ export class PocketSlipVault {
     }
 
     const normalizedItems: PayoutSlipItemInput[] = [];
+    const intentItems: PayoutIntentItem[] = [];
     let totalUsdMicro = 0n;
 
     for (const rawItem of input.items) {
@@ -1202,7 +2769,35 @@ export class PocketSlipVault {
         note: rawItem.note,
         recipientRef: rawItem.recipientRef,
       });
+      intentItems.push({
+        asset,
+        amountUnits: grossUnits,
+        mode: rawItem.mode ?? 'open',
+        recipientRef: rawItem.recipientRef,
+        note: rawItem.note,
+        noTakeBack: Boolean(rawItem.noTakeBack),
+      });
     }
+
+    const intent = payoutIntentFor('cryptoslip_batch_payout', intentItems, input.idempotencyKey);
+    this.assertPayoutJournalCanHold(
+      'cryptoslip_batch_payout with a noTakeBack item',
+      intentItems.some((item) => item.noTakeBack),
+    );
+    return this.runPayoutExclusive(() => this.batchPayoutExclusive(input, normalizedItems, totalUsdMicro, intent));
+  }
+
+  // The body of batchPayout, run under the payout lock of the operator wallet.
+  private async batchPayoutExclusive(
+    input: BatchPayoutToolInput,
+    normalizedItems: PayoutSlipItemInput[],
+    totalUsdMicro: bigint,
+    intent: PayoutIntent,
+  ): Promise<BatchPayoutToolResult> {
+    this.assertPayoutRequestOpen();
+    // A retry of a payout whose answer was lost gets that payout's links; nothing is spent or minted.
+    const replay = await this.settlePayoutIntent('cryptoslip_batch_payout', intent);
+    if (replay) return this.deliverBatchPayoutReplay(replay, input.format, input.items);
 
     // Enforce aggregate batch USD budget & rate limit BEFORE signing any permit
     this.policy.authorizeAndRecordSpend({
@@ -1211,19 +2806,9 @@ export class PocketSlipVault {
       dedupKey: `batch:${randomBytes(8).toString('hex')}:${normalizedItems.length}`,
     });
 
-    const signerForBatch = this.walletClient
-      ? fromViemWalletClient(this.walletClient as unknown as WalletClient)
-      : createSlipSignerFromKey(this.operatorPrivateKey);
-
-    const batchRes = await this.customBatchExecutor({
-      publicClient: this.publicClient,
-      ...(this.walletClient ? { walletClient: this.walletClient } : {}),
-      signer: signerForBatch,
-      paymasterSignerKey: this.operatorPrivateKey,
-      useCirclePaymaster: !this.walletClient,
-      bundlerUrls: this.transportOverrides.bundlerUrls,
-      bundlerFetch: this.transportOverrides.bundlerFetch,
-      vault: this.activeVault,
+    const { batchId, batchRes, entries } = await this.mintJournaledPayout({
+      tool: 'cryptoslip_batch_payout',
+      intent,
       items: normalizedItems,
     });
 
@@ -1232,7 +2817,10 @@ export class PocketSlipVault {
         this.createdRevocableSlipIds.push(m.slipId);
       }
     }
-    this.syncStateToDisk();
+    // Never lose the links over a failed write: the answer is the copy the operator needs now.
+    const writeWarning = this.trySyncStateToDisk();
+    // Never built from the minted list alone: a prepared slip the receipts did not match is listed, and kept.
+    const unmatched = this.unmatchedPayoutSlips(entries);
 
     const fmt = input.format ?? 'json';
     const rawOut = {
@@ -1240,13 +2828,58 @@ export class PocketSlipVault {
       txHashes: batchRes.txHashes,
       ...(fmt === 'json' || fmt === 'both' ? { outboundLinks: batchRes.mintedSlips } : {}),
       ...(fmt === 'csv' || fmt === 'both' ? { outboundCsv: batchRes.csv } : {}),
+      ...(unmatched.length > 0 ? { unmatched } : {}),
     };
 
-    return this.policy.redactOutput(rawOut, {
+    const callerPublicHexValues = extractCallerPublicHexTokens([
+      ...batchRes.txHashes,
+      ...input.items.flatMap((item) => [item.note, item.recipientRef]),
+    ]);
+    const redacted = this.policy.redactOutput(rawOut, {
       allowOutboundSlipLink: true,
-      outboundFields: ['outboundLinks', 'outboundCsv', 'url', 'sovereignUrl'],
+      outboundFields: ['outboundLinks', 'outboundCsv', 'url', 'sovereignUrl', 'telegramUrl', 'payload'],
       allowedPublicHashFields: ['txHashes', 'txHash'],
+      ...(callerPublicHexValues.length > 0 ? { publicHexValues: callerPublicHexValues } : {}),
     });
+    // Only now, with the answer built, is the request asked whether it can still carry it.
+    return withPayoutWarning(redacted, [writeWarning, this.finishPayoutDelivery(batchId)]);
+  }
+
+  private deliverBatchPayoutReplay(
+    replay: { batchId: string; entries: PocketSlipPendingMint[]; notMinted: number[] },
+    format: BatchPayoutToolInput['format'],
+    callerItems: BatchPayoutToolInput['items'] = [],
+  ): BatchPayoutToolResult {
+    const records = replay.entries.map((e) => this.payoutRecordFor(e));
+    for (const r of records) {
+      if (r.cancelLockedUntil === 0 && !this.createdRevocableSlipIds.includes(r.slipId)) {
+        // A slip found on Base after a restart was never tracked; track it now so reclaim finds it.
+        this.createdRevocableSlipIds.push(r.slipId);
+      }
+    }
+    const fmt = format ?? 'json';
+    const rawOut: BatchPayoutToolResult = {
+      count: records.length,
+      txHashes: [...new Set(replay.entries.map((e) => e.txHash).filter((h): h is Hex => Boolean(h)))],
+      ...(fmt === 'json' || fmt === 'both' ? { outboundLinks: records } : {}),
+      // The CSV writer prints an unknown hash as an empty cell.
+      ...(fmt === 'csv' || fmt === 'both'
+        ? { outboundCsv: exportMintedSlipsCsv(records as unknown as MintedPayoutSlipRecord[]) }
+        : {}),
+      replayed: true,
+      ...(replay.notMinted.length > 0 ? { notMinted: replay.notMinted } : {}),
+    };
+    // Only caller-supplied tool arguments are named as public hex — never values read from the state file.
+    const callerPublicHexValues = extractCallerPublicHexTokens(
+      callerItems.flatMap((item) => [item.note, item.recipientRef]),
+    );
+    const redacted = this.policy.redactOutput(rawOut, {
+      allowOutboundSlipLink: true,
+      outboundFields: ['outboundLinks', 'outboundCsv', 'url', 'sovereignUrl', 'telegramUrl', 'payload'],
+      allowedPublicHashFields: ['txHashes', 'txHash'],
+      ...(callerPublicHexValues.length > 0 ? { publicHexValues: callerPublicHexValues } : {}),
+    });
+    return withPayoutWarning(redacted, [this.finishPayoutDelivery(replay.batchId)]);
   }
 
   /**
@@ -1265,7 +2898,7 @@ export class PocketSlipVault {
     remainingChangeUnits: string;
     transportTier: string;
   }> {
-    await this.ensureBooted();
+    await this.ensureBooted('the split of cryptoslip_pay_x402_or_merchant (its change key is derived from the operator key)');
 
     if (this.pendingTransition) {
       await this.reconcilePendingTransition().catch(() => {});
@@ -1349,8 +2982,9 @@ export class PocketSlipVault {
       const healed = await this.reconcilePendingTransition(undefined, { preserveIfParentStillActive: true });
       if (!healed.promoted) {
         throw new PocketSlipError(
-          'Split broadcast is still awaiting Base confirmation; pendingTransition journal preserved for automatic recovery.',
+          `Split broadcast (${res.txHash}) is still awaiting Base confirmation; pendingTransition journal preserved for automatic recovery.`,
           'SPLIT_CONFIRMATION_PENDING',
+          { txHash: res.txHash },
         );
       }
     }
@@ -1430,8 +3064,16 @@ export class PocketSlipVault {
       ...(input.includeHtml ? { html: renderPrintableReceiptHtml(bundle) } : {}),
     };
 
+    const receiptPublicHexValues = extractCallerPublicHexTokens([
+      bundle.txHash,
+      bundle.orderDigest,
+      bundle.orderId,
+      bundle.merchantLabel,
+    ]);
+
     return redactSecretsFromToolOutput(out, {
       allowedPublicHashFields: ['txHash', 'orderDigest'],
+      ...(receiptPublicHexValues.length > 0 ? { publicHexValues: receiptPublicHexValues } : {}),
     });
   }
 
@@ -1443,15 +3085,30 @@ export class PocketSlipVault {
     scanOnly?: boolean;
     minAgeSeconds?: number;
   }): Promise<Record<string, unknown>> {
-    await this.ensureBooted();
+    await this.ensureBooted(
+      input.scanOnly || this.walletClient ? undefined : 'cryptoslip_reclaim_unclaimed (the money goes back to the operator address)',
+    );
+    // Under the payout lock: a held payout slip is either handed to a retry or taken back here, never both at once.
+    return this.runPayoutExclusive(() => this.reclaimUnclaimedExclusive(input));
+  }
 
+  // The body of reclaimUnclaimed, run under the payout lock of the operator wallet.
+  private async reclaimUnclaimedExclusive(input: {
+    slipId?: string;
+    scanOnly?: boolean;
+    minAgeSeconds?: number;
+  }): Promise<Record<string, unknown>> {
     if (input.scanOnly || !input.slipId) {
+      // Held payout slips are found by claim signer, also when their ids were never tracked (a payout that failed
+      // or was cancelled after its send), so the scan is not limited to the tracked ids.
+      const heldSlipIds = await this.locateHeldRevocablePayouts();
+      const candidateSlipIds = [...new Set([...this.createdRevocableSlipIds, ...heldSlipIds])];
       const reclaimable = await scanReclaimableSlips({
         publicClient: this.publicClient,
         creator: this.operatorAddress,
         vault: this.activeVault,
-        ...(this.createdRevocableSlipIds.length > 0
-          ? { candidateSlipIds: this.createdRevocableSlipIds }
+        ...(candidateSlipIds.length > 0
+          ? { candidateSlipIds }
           : {}),
         minAgeSeconds: input.minAgeSeconds ?? 0,
       });
@@ -1487,6 +3144,7 @@ export class PocketSlipVault {
       this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
         (id) => id !== target.slipId.toString(),
       );
+      this.forgetReclaimedPayout(target.slipId.toString(), target.vault);
       this.syncStateToDisk();
 
       return this.policy.redactOutput(
@@ -1519,6 +3177,7 @@ export class PocketSlipVault {
     this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
       (id) => id !== refunded.slipId.toString(),
     );
+    this.forgetReclaimedPayout(refunded.slipId.toString(), refunded.vault);
     this.syncStateToDisk();
 
     return this.policy.redactOutput(
@@ -1543,7 +3202,7 @@ export class PocketSlipVault {
     to?: string;
     assets?: readonly AnyAssetSymbol[];
   }): Promise<Record<string, unknown>> {
-    await this.ensureBooted();
+    await this.ensureBooted(this.walletClient ? undefined : 'cryptoslip_withdraw_referrals (it is signed and paid for by the operator key)');
 
     const destination = input?.to
       ? this.policy.assertSafeDestination(input.to)

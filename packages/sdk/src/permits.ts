@@ -36,9 +36,29 @@ import {
 
 const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const KEPT_RECOVERY_PURPOSE = 'CryptoSLIP/kept-slip-recovery/v1';
+const KEPT_HOP_V2_PURPOSE = 'CryptoSLIP/kept-hop-key/v2';
 const CREATED_RECOVERY_PURPOSE = 'CryptoSLIP/created-slip-recovery/v1';
+const MINT_NONCE_KEY_PURPOSE = 'CryptoSLIP/mint-nonce-key/v1';
+const CHILD_SLIP_KEY_PURPOSE = 'CryptoSLIP/child-slip-key/v1';
 const SPLIT_CHANGE_RECOVERY_PURPOSE = 'CryptoSLIP/split-change-recovery/v1';
 export const MAX_KEPT_SLIP_HOPS = 5;
+
+export type ChildSlipOpTag =
+  | 'swap_out'
+  | 'swap_change'
+  | 'combine_out'
+  | 'rearrange_change'
+  | 'swap_pay_change'
+  | 'split_change';
+
+export const ALL_CHILD_SLIP_OP_TAGS: readonly ChildSlipOpTag[] = [
+  'swap_out',
+  'swap_change',
+  'combine_out',
+  'rearrange_change',
+  'swap_pay_change',
+  'split_change',
+] as const;
 
 const INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
@@ -1661,6 +1681,9 @@ export async function signPairedEip3009Mint(
 // ============================================================================
 
 const SCOPED_KEY_PARAMS = parseAbiParameters('string, uint256, address, uint256, uint256');
+const MINT_NONCE_KEY_PARAMS = parseAbiParameters('string, uint256, address, bytes32, uint256');
+const KEPT_NONCE_KEY_PARAMS = parseAbiParameters('string, uint256, address, uint256, uint256, uint256');
+const CHILD_SLIP_KEY_PARAMS = parseAbiParameters('string, uint256, address, uint256, string, uint256, uint256');
 
 function normalizePrivateKeyBytes(walletPrivateKey: Hex | string): Uint8Array {
   const clean = (walletPrivateKey || '').trim().replace(/^0x/i, '');
@@ -1759,6 +1782,10 @@ export function deriveSplitChangeSlipKey(
   );
 }
 
+/**
+ * @deprecated Prefer `deriveMintNonceSlipKey` (Option C, chain-unique `mintAuthNonce`) for new
+ * gasless V3.2/V3.3 open mints. Retained for legacy V3 and historical slot recovery.
+ */
 export function deriveCreatedSlipKey(
   walletPrivateKey: Hex | string,
   vault: VaultTag,
@@ -1771,6 +1798,122 @@ export function deriveCreatedSlipKey(
     String(slotIndex),
     'Invalid created slip slot.',
   );
+}
+
+/**
+ * Option C (Task 93 Package 2): Derives a chain-unique open-slip key from a 32-byte random
+ * `mintAuthNonce` enforced unique on-chain by `MintAuthorizationUsed`.
+ * Byte-for-byte identical to `client/src/lib/keptSlipRecovery.ts:deriveMintNonceSlipKey`.
+ */
+export function deriveMintNonceSlipKey(
+  walletPrivateKey: Hex | string,
+  vault: VaultTag,
+  mintAuthNonce: Hex | string,
+): Hex {
+  const vaultAddr = getAddress(VAULTS[vault].address);
+  const cleanNonce = String(mintAuthNonce || '').trim().toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(cleanNonce)) {
+    throw new Error('Invalid mint authorization nonce.');
+  }
+  const secretBytes = normalizePrivateKeyBytes(walletPrivateKey);
+  try {
+    for (let counter = 0; counter < 256; counter++) {
+      const encoded = encodeAbiParameters(MINT_NONCE_KEY_PARAMS, [
+        MINT_NONCE_KEY_PURPOSE,
+        BigInt(BASE_CHAIN_ID),
+        vaultAddr,
+        cleanNonce as Hex,
+        BigInt(counter),
+      ]);
+      const mac = hmac(sha256, secretBytes, hexToBytes(encoded));
+      const scalar = bytesToBigInt(mac);
+      if (scalar > 0n && scalar < SECP256K1_ORDER) {
+        return bytesToHex(mac);
+      }
+    }
+    throw new Error('Could not prepare recoverable slip key');
+  } finally {
+    secretBytes.fill(0);
+  }
+}
+
+/**
+ * Option C (Task 93 Package 2): O(1) nonce-bound kept-slip key (`CryptoSLIP/kept-hop-key/v2`).
+ * Byte-for-byte identical to `client/src/lib/keptSlipRecovery.ts:deriveKeptSlipNonceKey`.
+ */
+export function deriveKeptSlipNonceKey(
+  walletPrivateKey: Hex | string,
+  vault: VaultTag,
+  slipId: string | bigint | number,
+  nonce: number | bigint,
+): Hex {
+  const vaultAddr = getAddress(VAULTS[vault].address);
+  const id = BigInt(slipId);
+  const n = BigInt(nonce);
+  if (id <= 0n || id >= 1n << 256n) throw new Error('Invalid original slip number.');
+  if (n < 0n || n >= 1n << 256n) throw new Error('Invalid slip nonce.');
+  const secretBytes = normalizePrivateKeyBytes(walletPrivateKey);
+  try {
+    for (let counter = 0; counter < 256; counter++) {
+      const encoded = encodeAbiParameters(KEPT_NONCE_KEY_PARAMS, [
+        KEPT_HOP_V2_PURPOSE,
+        BigInt(BASE_CHAIN_ID),
+        vaultAddr,
+        id,
+        n,
+        BigInt(counter),
+      ]);
+      const mac = hmac(sha256, secretBytes, hexToBytes(encoded));
+      const scalar = bytesToBigInt(mac);
+      if (scalar > 0n && scalar < SECP256K1_ORDER) {
+        return bytesToHex(mac);
+      }
+    }
+    throw new Error('Could not prepare recoverable kept slip key');
+  } finally {
+    secretBytes.fill(0);
+  }
+}
+
+/**
+ * Option C (Task 93 Package 2): Chain-unique child-slip key bound to burned parent slip ID and opTag.
+ * Byte-for-byte identical to `client/src/lib/keptSlipRecovery.ts:deriveChildSlipKey`.
+ */
+export function deriveChildSlipKey(
+  walletPrivateKey: Hex | string,
+  vault: VaultTag,
+  canonicalParentSlipId: string | bigint | number,
+  opTag: ChildSlipOpTag,
+  outputIndex = 0,
+): Hex {
+  const vaultAddr = getAddress(VAULTS[vault].address);
+  const parentId = BigInt(canonicalParentSlipId);
+  if (parentId <= 0n || parentId >= 1n << 256n) throw new Error('Invalid parent slip number.');
+  if (!Number.isInteger(outputIndex) || outputIndex < 0 || outputIndex > 255) {
+    throw new Error('Invalid child output index.');
+  }
+  const secretBytes = normalizePrivateKeyBytes(walletPrivateKey);
+  try {
+    for (let counter = 0; counter < 256; counter++) {
+      const encoded = encodeAbiParameters(CHILD_SLIP_KEY_PARAMS, [
+        CHILD_SLIP_KEY_PURPOSE,
+        BigInt(BASE_CHAIN_ID),
+        vaultAddr,
+        parentId,
+        opTag,
+        BigInt(outputIndex),
+        BigInt(counter),
+      ]);
+      const mac = hmac(sha256, secretBytes, hexToBytes(encoded));
+      const scalar = bytesToBigInt(mac);
+      if (scalar > 0n && scalar < SECP256K1_ORDER) {
+        return bytesToHex(mac);
+      }
+    }
+    throw new Error('Could not prepare recoverable child slip key');
+  } finally {
+    secretBytes.fill(0);
+  }
 }
 
 function normalizeIdentifierToAddressLower(value?: string): string {
@@ -1790,7 +1933,8 @@ function normalizeIdentifierToAddressLower(value?: string): string {
 /**
  * Picks the next deterministic kept-slip key for `slipId` that does NOT collide with
  * `currentClaimSigner`, the wallet's own address, or any address/key in `forbiddenAddresses`.
- * Byte-for-byte identical to `client/src/lib/keptSlipRecovery.ts:deriveNextSlipHolderKey`.
+ * When `currentNonce` (on-chain `nonces[slipId]`) is supplied, derives O(1) nonce-bound
+ * `CryptoSLIP/kept-hop-key/v2` keys matching `client/src/lib/keptSlipRecovery.ts:deriveNextSlipHolderKey`.
  */
 export function deriveNextSlipHolderKey(
   walletPrivateKey: Hex | string,
@@ -1798,6 +1942,7 @@ export function deriveNextSlipHolderKey(
   slipId: string | bigint | number,
   currentClaimSigner?: string,
   forbiddenAddresses: Iterable<string> = [],
+  currentNonce?: number | bigint,
 ): Hex {
   const cleanWalletPk = `0x${String(walletPrivateKey).trim().replace(/^0x/i, '').toLowerCase()}` as Hex;
   const walletAddress = privateKeyToAddress(cleanWalletPk);
@@ -1810,6 +1955,16 @@ export function deriveNextSlipHolderKey(
   }
 
   const slipIdStr = String(slipId);
+  if (currentNonce !== undefined) {
+    const baseNonce = BigInt(currentNonce);
+    for (let offset = 0n; offset < 16n; offset++) {
+      const candidate = deriveKeptSlipNonceKey(cleanWalletPk, vault, slipIdStr, baseNonce + offset);
+      if (!forbidden.has(privateKeyToAddress(candidate).toLowerCase())) {
+        return candidate;
+      }
+    }
+  }
+
   let startHop = 0;
   if (currentLower) {
     for (let h = 0; h < MAX_KEPT_SLIP_HOPS; h++) {

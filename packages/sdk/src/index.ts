@@ -6,6 +6,7 @@ export * from './batch.js';
 export * from './operations.js';
 export * from './paymaster.js';
 export * from './voice.js';
+export * from './replayStore.js';
 export * from './receipts.js';
 export * from './middleware.js';
 export * from './policy.js';

@@ -10,6 +10,7 @@ import {
   type Hex,
 } from 'viem';
 import { BLOCKED_PAYMENT_TARGETS } from './constants.js';
+import { CLAIM_SECRET_TEXT_FORMS, containsClaimSecretText } from './link.js';
 
 export { BLOCKED_PAYMENT_TARGETS } from './constants.js';
 
@@ -519,10 +520,20 @@ export interface RedactToolOutputOptions {
   outboundFields?: readonly string[];
   /** Property names holding public on-chain transaction/order digests (`0x` + 64 hex) that are safe to display. */
   allowedPublicHashFields?: readonly string[];
+  /**
+   * Public 64-hex values that your own code produced: a transaction hash, a UserOperation hash, an order
+   * reference. Wherever one of exactly these values appears as bare hex (inside a CSV row, an HTML receipt,
+   * a log line), it is left alone; the comparison ignores case and the `0x` prefix. Every other 64-hex value
+   * is still removed, and a named value under a secret field name or in a key position (`_k<hex>`) is still
+   * removed. Never fill this from text that a model, a payer or a merchant chose.
+   */
+  publicHexValues?: readonly string[];
 }
 
+// Field names whose value is a secret whatever it looks like. The parser fields that hold part of a
+// credential (sealed prefix, salt, seal token) are here too: as bare text they match no pattern.
 const SENSITIVE_FIELD_NAME_RE =
-  /^(?:private[_-]?key|secret[_-]?key|claim[_-]?key|ephemeral[_-]?key|local[_-]?key|change[_-]?key|voice[_-]?key|seed|mnemonic|raw[_-]?secret)$/i;
+  /^(?:private[_-]?key|secret[_-]?key|claim[_-]?key|ephemeral[_-]?key|local[_-]?key|change[_-]?key|voice[_-]?key|seed|mnemonic|raw[_-]?secret|claim[_-]?key[_-]?prefix|code[_-]?salt|social[_-]?seal|seal[_-]?token)$/i;
 
 const DEFAULT_OUTBOUND_LINK_FIELDS = new Set([
   'outboundSlipUrl',
@@ -532,23 +543,33 @@ const DEFAULT_OUTBOUND_LINK_FIELDS = new Set([
   'sovereignUrl',
 ]);
 
-const CLAIM_KEY_IN_LINK_RE = /(_k)(?:0x)?[0-9a-fA-F]{64}/g;
-const SEALED_PREFIX_IN_LINK_RE = /(_s)[0-9a-fA-F]{48}/g;
-const FRAGMENT_SECRET_PARAM_RE = /([&#?])(vk|en|code|seal)=[A-Za-z0-9_-]{4,}/g;
-const RAW_64_HEX_RE = /(^|[^0-9a-fA-F])((?:0x)?[0-9a-fA-F]{64})(?![0-9a-fA-F])/g;
+// The text forms come from one list in link.ts, shared with the link checks and the relay leak check.
+const REDACTION_RULES = CLAIM_SECRET_TEXT_FORMS.map((form) => ({
+  scope: form.scope,
+  pattern: new RegExp(form.source, `${form.flags}g`),
+  marker: form.marker,
+}));
 
-function redactStringSecrets(input: string): string {
-  return input
-    .replace(CLAIM_KEY_IN_LINK_RE, '$1[REDACTED_CLAIM_KEY]')
-    .replace(SEALED_PREFIX_IN_LINK_RE, '$1[REDACTED_SEAL]')
-    .replace(FRAGMENT_SECRET_PARAM_RE, '$1$2=[REDACTED]')
-    .replace(RAW_64_HEX_RE, '$1[REDACTED_SECRET]');
+type PublicHexTest = (hexLowercaseWithout0x: string) => boolean;
+
+function redactStringSecrets(input: string, isPublicHex?: PublicHexTest): string {
+  let out = input;
+  for (const rule of REDACTION_RULES) {
+    out = out.replace(rule.pattern, (match: string, kept: string, secret: string) =>
+      rule.scope === 'bare-hex' && isPublicHex?.(secret.replace(/^0x/i, '').toLowerCase())
+        ? match
+        : `${kept}${rule.marker}`,
+    );
+  }
+  // Fail closed: a form that only shows after URL decoding (an encoded name, `+` for a space) cannot be
+  // cut out in place, so the whole string goes.
+  return containsClaimSecretText(out, { isPublicHex }) ? '[REDACTED_SECRET]' : out;
 }
 
 /**
- * `V-01` Defense: Recursively strips any `_k<64-hex>`, `_s<48-hex>`, voice/note fragment secret,
- * or raw 64-hex private key material from strings, Errors, Arrays, Maps, Sets, and plain objects
- * before returning tool results to an LLM context window.
+ * `V-01` Defense: Recursively strips every claim-secret text form of `CLAIM_SECRET_TEXT_FORMS` (keys,
+ * sealed prefixes, seals, salts, codes, voice keys, binary payloads, raw 64-hex keys) from strings,
+ * Errors, Arrays, Maps, Sets, and plain objects before returning tool results to an LLM context window.
  */
 export function redactSecretsFromToolOutput<T>(
   value: T,
@@ -560,6 +581,18 @@ export function redactSecretsFromToolOutput<T>(
     options?.outboundFields ?? [...DEFAULT_OUTBOUND_LINK_FIELDS],
   );
   const publicHashFields = new Set<string>(options?.allowedPublicHashFields ?? []);
+  // Only well-formed 64-hex strings count; anything else in the option is ignored rather than thrown on.
+  const publicHex = new Set<string>();
+  if (Array.isArray(options?.publicHexValues)) {
+    for (const candidate of options.publicHexValues as readonly unknown[]) {
+      if (typeof candidate === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(candidate)) {
+        publicHex.add(candidate.replace(/^0x/i, '').toLowerCase());
+      }
+    }
+  }
+  const isPublicHex: PublicHexTest | undefined =
+    publicHex.size > 0 ? (hex) => publicHex.has(hex) : undefined;
+  const redactString = (text: string): string => redactStringSecrets(text, isPublicHex);
 
   const visit = (node: unknown, fieldName?: string): unknown => {
     if (node === null || node === undefined) return node;
@@ -578,7 +611,7 @@ export function redactSecretsFromToolOutput<T>(
       ) {
         return node;
       }
-      return redactStringSecrets(node);
+      return redactString(node);
     }
 
     if (typeof node === 'bigint' || typeof node === 'number' || typeof node === 'boolean') {
@@ -595,13 +628,14 @@ export function redactSecretsFromToolOutput<T>(
     seen.add(node);
 
     if (node instanceof Error) {
-      const cleanErr = new Error(redactStringSecrets(node.message));
+      const cleanErr = new Error(redactString(node.message));
       cleanErr.name = node.name;
       delete cleanErr.stack;
       return cleanErr;
     }
 
-    if (node instanceof Uint8Array) {
+    // Every typed array and DataView, not only Uint8Array: a key fits in any of them.
+    if (ArrayBuffer.isView(node)) {
       return `[REDACTED_BYTES:${node.byteLength}]`;
     }
 
@@ -617,8 +651,13 @@ export function redactSecretsFromToolOutput<T>(
     if (node instanceof Map) {
       const nextMap = new Map<unknown, unknown>();
       for (const [k, v] of node.entries()) {
-        const cleanKey = typeof k === 'string' ? redactStringSecrets(k) : visit(k);
-        nextMap.set(cleanKey, visit(v, typeof k === 'string' ? k : undefined));
+        const cleanKey = typeof k === 'string' ? redactString(k) : visit(k);
+        // A secret field name hides its value whatever its type, as in a plain object (a bigint key too).
+        if (typeof k === 'string' && SENSITIVE_FIELD_NAME_RE.test(k)) {
+          nextMap.set(cleanKey, '[REDACTED_SECRET]');
+        } else {
+          nextMap.set(cleanKey, visit(v, typeof k === 'string' ? k : undefined));
+        }
       }
       return nextMap;
     }
