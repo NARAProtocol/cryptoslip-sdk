@@ -1,6 +1,6 @@
 {
   "name": "@cryptoslip/sdk",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Official TypeScript SDK for CryptoSLIP Protocol V3.2 on Base Mainnet (8453)",
   "license": "MIT",
   "homepage": "https://slip.naraprotocol.io",
@@ -71,6 +71,10 @@
       "types": "./dist/voice.d.ts",
       "default": "./dist/voice.js"
     },
+    "./replayStore": {
+      "types": "./dist/replayStore.d.ts",
+      "default": "./dist/replayStore.js"
+    },
     "./receipts": {
       "types": "./dist/receipts.d.ts",
       "default": "./dist/receipts.js"
@@ -97,6 +101,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "lint": "oxlint src"
   },
   "dependencies": {

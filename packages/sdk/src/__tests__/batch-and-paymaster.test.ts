@@ -200,9 +200,14 @@ function buildCanonicalNaraV4SwapCalldata(options?: {
   });
 }
 
+// Checks against live Base are opt-in: they need the network, so they are not part of `npm test`.
+// Run them with `npm run test:live` (vitest.live.config.ts sets SDK_LIVE_TESTS and selects the "[live]" titles).
+const liveIt = process.env.SDK_LIVE_TESTS === '1' ? it : it.skip;
+
 describe('1. 1-Tx 500-Slip Multicall3 Batch Dispenser (`batch.ts`)', () => {
-  it('encodes 50 USDC slips into 1 Multicall3.aggregate3 tx with bc_ea68lz8s suffix and signs in <50ms', async () => {
-    // Warm up V8 JIT once before timed 50-slip benchmark (using distinct warmup credentials!)
+  it('encodes 50 USDC slips into 1 Multicall3.aggregate3 tx with bc_ea68lz8s suffix', async () => {
+    // A first, smaller batch with its own credentials. It used to warm up the JIT before a 50 ms wall-clock
+    // assertion; that assertion is gone, because speed on a shared machine is not something a gate can check.
     const warmupCreds = generateBatchClaimCredentials(10);
     await prepareBatchPayoutSlips({
       signer: PARTNER_KEY,
@@ -224,15 +229,11 @@ describe('1. 1-Tx 500-Slip Multicall3 Batch Dispenser (`batch.ts`)', () => {
       recipientRef: `user_${idx}`,
     }));
 
-    const t0 = performance.now();
     const prepared = await prepareBatchPayoutSlips({
       signer: PARTNER_KEY,
       items,
       chainTimestampSec: 1_795_000_000,
     });
-    const elapsedMs = performance.now() - t0;
-
-    expect(elapsedMs).toBeLessThan(50);
 
     // Also verify PolicyGuardedSigner (V-01) intercepts every EIP-712 message (never bypassed!)
     const guardedPartner = createPolicyGuardedSigner(PARTNER_ACCOUNT, {
@@ -1070,10 +1071,12 @@ describe('3. Serverless Circle TokenPaymasterV08 Parity & V-04 Transport (`payma
     expect(partnerPlan.effectiveMode).toBe('partner');
     expect(partnerPlan.allowEdgeRelay).toBe(true);
 
-    // RelayGatewayClient: primary 503 -> fails over to Akash secondary + attaches X-CryptoSLIP-Partner-Key
+    // RelayGatewayClient: default PRODUCTION_EDGE_GATEWAYS omits retired relay1.cryptoslip.tech;
+    // explicit multi-gateway failover sends X-CryptoSLIP-Partner-Key strictly to primary origin ONLY.
     const seenRequests: Array<{ url: string; partnerHeader: string | null }> = [];
-    const expectedRelayHash = keccak256(stringToHex('akash-failover-tx'));
+    const expectedRelayHash = keccak256(stringToHex('backup-failover-tx'));
     const relayClient = new RelayGatewayClient({
+      gatewayUrls: ['https://cryptoslip-edge.naraprotocol.workers.dev', 'https://backup-relay.example'],
       partnerKey: 'cspk_partner_99',
       fetchFn: async (input, init) => {
         const url = String(input);
@@ -1097,10 +1100,27 @@ describe('3. Serverless Circle TokenPaymasterV08 Parity & V-04 Transport (`payma
 
     const postRes = await relayClient.postRelay('/api/relay/cash', { slipId: '42' });
     expect(postRes.txHash).toBe(expectedRelayHash);
-    expect(postRes.gatewayUrl).toBe('https://relay1.cryptoslip.tech');
+    expect(postRes.gatewayUrl).toBe('https://backup-relay.example');
     expect(seenRequests).toHaveLength(2);
     expect(seenRequests[0]!.partnerHeader).toBe('cspk_partner_99');
-    expect(seenRequests[1]!.partnerHeader).toBe('cspk_partner_99');
+    expect(seenRequests[1]!.partnerHeader).toBeNull();
+
+    // HTTP 451 (Sanctions / Legal Reasons) is strictly FINAL — zero failover to backup origin
+    let count451 = 0;
+    const sanctionsClient = new RelayGatewayClient({
+      gatewayUrls: ['https://cryptoslip-edge.naraprotocol.workers.dev', 'https://backup-relay.example'],
+      fetchFn: async () => {
+        count451 += 1;
+        return new Response(JSON.stringify({ ok: false, error: 'Unavailable for legal reasons' }), {
+          status: 451,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    await expect(sanctionsClient.postRelay('/api/relay/cash', { slipId: '99' })).rejects.toThrow(
+      RelayRejectedError,
+    );
+    expect(count451).toBe(1);
 
     // Refuses accidental claim-key leak in relay JSON body before any HTTP request
     await expect(
@@ -1151,7 +1171,7 @@ describe('3. Serverless Circle TokenPaymasterV08 Parity & V-04 Transport (`payma
 });
 
 describe('4. Live Base Mainnet (8453) Read-Only `eth_call` Simulation', () => {
-  it('verifies Multicall3 + MintPermit + USDC EIP-3009 signature acceptance on live Base Mainnet v33 Vault', async () => {
+  liveIt('[live] verifies Multicall3 + MintPermit + USDC EIP-3009 signature acceptance on live Base Mainnet v33 Vault', async () => {
     const publicClient = createPublicClient({
       chain: base,
       transport: fallback(DEFAULT_BASE_RPC_URLS.map((url) => http(url, { timeout: 8_000 }))),
@@ -1281,6 +1301,13 @@ describe('4. Live Base Mainnet (8453) Read-Only `eth_call` Simulation', () => {
     expect(execOptsCheck.publicClient).toBe(basePublicClient);
     expect(keepOptsCheck.publicClient).toBe(basePublicClient);
     expect(splitOptsCheck.publicClient).toBe(basePublicClient);
+  });
+
+  liveIt('[live] runs prepareBatchPayoutSlips, canSponsorWithCircleUsdcPaymaster and readOnChainSlip with uncast clients on live Base', async () => {
+    const basePublicClient = createPublicClient({
+      chain: base,
+      transport: fallback(DEFAULT_BASE_RPC_URLS.map((url) => http(url, { timeout: 8_000 }))),
+    });
 
     // Live runtime execution passing uncast `basePublicClient` into `prepareBatchPayoutSlips`, `canSponsorWithCircleUsdcPaymaster`, and `readOnChainSlip`
     const [preparedViaBaseClient, sponsorCheck, slip1] = await Promise.all([

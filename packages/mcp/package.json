@@ -1,6 +1,6 @@
 {
   "name": "@cryptoslip/mcp",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "mcpName": "io.github.NARAProtocol/cryptoslip",
   "description": "PocketSlip MCP Server & OpenClaw Skill for CryptoSLIP Protocol V3.2 on Base Mainnet (8453)",
   "license": "MIT",
@@ -60,6 +60,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "pretest": "npm run build --prefix ../sdk && npm run build",
     "test": "vitest run",
     "lint": "oxlint src",
     "start": "node ./dist/cli.js"

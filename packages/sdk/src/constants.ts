@@ -66,7 +66,6 @@ export const CANONICAL_SHARE_ORIGIN = 'https://slip.naraprotocol.io' as const;
 export const SOVEREIGN_ENS_ORIGIN = 'https://cryptoslip.eth.limo' as const;
 export const TELEGRAM_APP_LINK = 'https://t.me/cryptoslip_bot/SLIP' as const;
 export const WORKER_RELAY_GATEWAY = 'https://cryptoslip-edge.naraprotocol.workers.dev' as const;
-export const AKASH_RELAY_GATEWAY = 'https://relay1.cryptoslip.tech' as const;
 export const VOICE_GATEWAY_URL = 'https://cryptoslip-voice.naraprotocol.workers.dev' as const;
 
 /** Compressed secp256k1 public key for the Cloudflare Worker Slip Seal (`cs-seal-v1`). */
@@ -551,6 +550,7 @@ export function isNaraDualAttributionTarget(to: string | null | undefined, data?
 export const BLOCKED_PAYMENT_TARGETS: ReadonlySet<string> = new Set<string>([
   ZERO_ADDRESS,
   '0x000000000000000000000000000000000000dead',
+  TREASURY_SAFE_ADDRESS.toLowerCase(),
   USDC_BASE_ADDRESS.toLowerCase(),
   CBBTC_BASE_ADDRESS.toLowerCase(),
   NARA_BASE_ADDRESS.toLowerCase(),

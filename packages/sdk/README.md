@@ -41,8 +41,9 @@ import { prepareBatchPayoutSlips, executeBatchPayoutSlips } from '@cryptoslip/sd
 import { keepSlip, claimSlip, splitAndPay, combineSlips } from '@cryptoslip/sdk/operations';
 import { RelayGatewayClient } from '@cryptoslip/sdk/paymaster';
 import { encryptVoiceEnvelope, uploadBurnOnPlayVoice } from '@cryptoslip/sdk/voice';
-import { createSignedPaymentReceipt, verifyPaymentReceiptOnChain } from '@cryptoslip/sdk/receipts';
-import { withCryptoSlip, attachRefundSlipHeader } from '@cryptoslip/sdk/middleware';
+import { createInMemoryPaymentReplayStore } from '@cryptoslip/sdk/replayStore';
+import { createSignedPaymentReceipt, issueVerifiedPaymentReceipt, verifyPaymentReceiptOnChain, redeemPaymentReceipt } from '@cryptoslip/sdk/receipts';
+import { withCryptoSlip, issueRefundSlip, signPaymentProof } from '@cryptoslip/sdk/middleware';
 import { BoundedAgentPolicy, createPolicyGuardedSigner } from '@cryptoslip/sdk/policy';
 import { scanPocketSlipsFromChain, findActiveSlipByClaimSigner } from '@cryptoslip/sdk/recovery';
 ```
@@ -55,11 +56,26 @@ import { scanPocketSlipsFromChain, findActiveSlipByClaimSigner } from '@cryptosl
 
 Create up to `500` non-custodial `USDC` or `cbBTC` payout links in **one Base transaction** using offline EIP-3009 `ReceiveWithAuthorization` + `MintPermit` (`relayer = address(0)`). Preserves `creator = partnerWallet` on every slip so your platform earns `0.25%` lifetime referral rewards when recipients claim.
 
+Each slip's claim key (or claim code) is made on your machine and is the only way to claim that slip, so the recipe stores every key **before** the first transaction is sent (`onBeforeBroadcast`). If anything fails after a send, the error is a `BatchPayoutIncompleteError` that still carries every prepared slip; never retry without storing them first.
+
 ```ts
+import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 import { createPublicClient, createWalletClient, http } from 'viem';
 import { base } from 'viem/chains';
 import { privateKeyToAccount } from 'viem/accounts';
-import { executeBatchPayoutSlips } from '@cryptoslip/sdk/batch';
+import { BatchPayoutIncompleteError, executeBatchPayoutSlips } from '@cryptoslip/sdk/batch';
+
+// Write-ahead store for slip keys: one JSON line per call, flushed to disk before anything is sent.
+// Use your own secrets store or database instead if you have one; it must survive a crash or restart.
+function saveSlipKeys(record: unknown): void {
+  const fd = openSync('./slip-keys.jsonl', 'a', 0o600);
+  try {
+    writeSync(fd, JSON.stringify(record, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)) + '\n');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 const partnerSigner = privateKeyToAccount(process.env.PARTNER_SIGNER_KEY as `0x${string}`);
 const publicClient = createPublicClient({ chain: base, transport: http('https://mainnet.base.org') });
@@ -77,15 +93,25 @@ const payouts = Array.from({ length: 500 }, (_, i) => ({
   note: `Tournament #42 Prize #${i + 1}`,
 }));
 
-const result = await executeBatchPayoutSlips({
-  publicClient,
-  walletClient,
-  signer: partnerSigner,
-  items: payouts,
-});
-
-console.log(`Minted ${result.mintedSlips.length} slips in tx:`, result.txHashes);
-// Deliver result.mintedSlips[i].url ('https://slip.naraprotocol.io/#startapp=slip_...') via private DM!
+try {
+  const result = await executeBatchPayoutSlips({
+    publicClient,
+    walletClient,
+    signer: partnerSigner,
+    items: payouts,
+    // Called once, after the checks that need no send and before the first transaction. If it throws, nothing is sent.
+    onBeforeBroadcast: (prepared) => saveSlipKeys({ kind: 'payout', creator: prepared.creator, slips: prepared.slips }),
+  });
+  console.log(`Minted ${result.mintedSlips.length} slips in tx:`, result.txHashes);
+  // Deliver result.mintedSlips[i].url ('https://slip.naraprotocol.io/#startapp=slip_...') via private DM!
+} catch (err) {
+  if (err instanceof BatchPayoutIncompleteError) {
+    // Some transactions may have minted. Every key is already in slip-keys.jsonl and also on err.prepared
+    // (not printed by console.log). err.txHashes and err.mintedSlips say what is known to be on Base.
+    console.error(err.message, err.txHashes);
+  }
+  throw err;
+}
 ```
 
 ---
@@ -94,82 +120,160 @@ console.log(`Minted ${result.mintedSlips.length} slips in tx:`, result.txHashes)
 
 Let winning traders move payouts into a `1:1` non-commingled, fresh ephemeral key (`0%` 1st `Keep` fee) so public copy-trading graphs cannot link their trading history to their personal spending wallet.
 
+A keep moves the slip to a new key, and a split moves the change to a new key. Once the signed permit has left your process it can still land on Base after any error, and only that new key can then claim or take back the slip. So the recipe derives the new keys from a master key you already keep (`recoveryMasterKey`, so the recovery scan can find them again) **and** stores each key before anything is sent (`onBeforeBroadcast`). If the send fails, the error is an `OperationOutcomeUnknownError` that carries the new key as well (`err.newPrivateKey`, not printed by `console.log`); `err.definitePreBroadcast` is `true` only when nothing can have been sent.
+
 ```ts
 import { createPublicClient, http } from 'viem';
 import { base } from 'viem/chains';
 import { parseSlipUrl } from '@cryptoslip/sdk/link';
-import { keepSlip, splitAndPay } from '@cryptoslip/sdk/operations';
+import { keepSlip, OperationOutcomeUnknownError, splitAndPay } from '@cryptoslip/sdk/operations';
 import { RelayGatewayClient } from '@cryptoslip/sdk/paymaster';
 
 const publicClient = createPublicClient({ chain: base, transport: http('https://mainnet.base.org') });
 const relayClient = new RelayGatewayClient();
+// A key you already store safely (not the slip key). Every new slip key is derived from it.
+const recoveryMasterKey = process.env.SLIP_RECOVERY_MASTER_KEY as `0x${string}`;
+// saveSlipKeys: the write-ahead store of recipe 1.
 
 // 1. Parse the inbound payout link ('<YOUR_SLIP_URL>') strictly from its # fragment
 const parsed = parseSlipUrl('<YOUR_SLIP_URL>');
 if (!parsed?.claimKey) throw new Error('Expected open slip URL');
 
-// 2. Rotate claimSigner on-chain at 0% fee into a fresh local key (invalidating the original link)
-const kept = await keepSlip({
-  publicClient,
-  relayClient,
-  slipId: parsed.id,
-  vault: parsed.vault,
-  claimSigner: parsed.claimKey,
-});
+try {
+  // 2. Rotate claimSigner on-chain at 0% fee into a fresh local key (invalidating the original link)
+  const kept = await keepSlip({
+    publicClient,
+    relayClient,
+    slipId: parsed.id,
+    vault: parsed.vault,
+    claimSigner: parsed.claimKey,
+    recoveryMasterKey,
+    onBeforeBroadcast: (rotated) => saveSlipKeys({ kind: 'keep', ...rotated }),
+  });
 
-// 3. Spend an exact slice ($2.50 USDC) to a merchant while keeping remaining change in a new rotated slip
-const spend = await splitAndPay({
-  publicClient,
-  relayClient,
-  slipId: kept.slipId,
-  vault: kept.vault,
-  claimSigner: kept.newClaimPrivateKey,
-  paymentAmount: 2_500_000n,
-  merchant: '0x1111111111111111111111111111111111111199',
-});
+  // 3. Spend an exact slice ($2.50 USDC) to a merchant while keeping remaining change in a new rotated slip
+  const spend = await splitAndPay({
+    publicClient,
+    relayClient,
+    slipId: kept.slipId,
+    vault: kept.vault,
+    claimSigner: kept.newClaimPrivateKey,
+    paymentAmount: 2_500_000n,
+    merchant: '0x1111111111111111111111111111111111111199',
+    recoveryMasterKey,
+    onBeforeBroadcast: (change) => saveSlipKeys({ kind: 'split', vault: kept.vault, ...change }),
+  });
 
-console.log('Merchant paid in tx:', spend.txHash);
+  console.log('Merchant paid in tx:', spend.txHash);
+} catch (err) {
+  if (err instanceof OperationOutcomeUnknownError) {
+    // The new key is already stored (and on err.newPrivateKey). Wait for the permit deadline or check the
+    // slip on Base before you retry: a retry signs a second permit for the same slip.
+    console.error(err.message);
+  }
+  throw err;
+}
+```
+
+#### 2b. Combine many slips into one
+
+`combineSlips` sends one transaction per batch of up to 10 slips (and one per No take-back creator), each with its own change key. The hook runs once per batch, before that batch is signed or sent, and says where its key came from (`changeKeySource`: `'derived'`, or `'random_after_collision'` when the derived address was not allowed for that batch, or `'random'` without `recoveryMasterKey`). If batch N fails, the error carries the hashes and change keys of batches 1 to N-1 (`err.completedBatches`) and the key of batch N.
+
+```ts
+import { combineSlips, OperationOutcomeUnknownError } from '@cryptoslip/sdk/operations';
+
+try {
+  const combined = await combineSlips({
+    publicClient,
+    relayClient,
+    slips: heldSlips.map((s) => ({ slipId: s.slipId, claimSigner: s.claimPrivateKey })),
+    vault: 'v33',
+    recoveryMasterKey,
+    onBeforeBroadcast: (batch) => saveSlipKeys({ kind: 'combine', ...batch }),
+  });
+  console.log(combined.executedBatches.map((b) => b.txHash));
+} catch (err) {
+  if (err instanceof OperationOutcomeUnknownError) {
+    console.error(err.message, err.completedBatches.map((b) => b.txHash));
+  }
+  throw err;
+}
 ```
 
 ---
 
-### 3. Hono / HTTP `402` `withCryptoSlip()` Zero-Key Tollbooth + Overcharge Refund Header
+### 3. Hono / HTTP `402` `withCryptoSlip()` Zero-Key Tollbooth + Confirmed Overcharge Refunds
 
-Gate any paid API, inference endpoint, or webhook behind Base settlement straight into a watch-only merchant Safe (**zero private key on the API server**). Includes concurrent `slipId` replay protection and stateless `X-Payment-Refund-Slip` overcharge refunds.
+Gate any paid API, inference endpoint, or webhook behind confirmed Base settlement straight into a watch-only merchant Safe (**zero private key on the API server**).
+
+- For one process where restarts do not matter, set `singleProcess: true` (the in-memory store protects one process only; a restart forgets redeemed payments and a second instance does not see it).
+- For serverless, load-balanced, or multi-instance hosts, pass a durable shared `PaymentReplayStore` (`scope: 'shared'`). **Two distinct services sharing one `merchantAddress` MUST share one `PaymentReplayStore`** so one `X-Payment-Tx` payment cannot serve both services.
+- Submitting a claim link in `X-Slip` is intended only over TLS terminated by infrastructure the merchant controls; prefer signed permits or signed `X-Payment-Tx` proofs (`signPaymentProof`) when third-party proxies sit in front.
 
 ```ts
 import { Hono } from 'hono';
 import { createPublicClient, http } from 'viem';
 import { base } from 'viem/chains';
-import { withCryptoSlip, attachRefundSlipHeader } from '@cryptoslip/sdk/middleware';
+import { createInMemoryPaymentReplayStore, type PaymentReplayStore } from '@cryptoslip/sdk/replayStore';
+import { withCryptoSlip, issueRefundSlip } from '@cryptoslip/sdk/middleware';
 
 const app = new Hono();
 const publicClient = createPublicClient({ chain: base, transport: http('https://mainnet.base.org') });
+const MERCHANT_SAFE = '0x1111111111111111111111111111111111111199'; // Replace with your own watch-only Base Safe
+
+// Single-process dev/hobby deployment (replace with your SQL/Redis PaymentReplayStore in production!)
+const replayStore: PaymentReplayStore = createInMemoryPaymentReplayStore();
+
+// Derive orderId AND price from the SAME request field (`order`) so a payer cannot decouple
+// a cheap tier from a higher-priced order ID.
+const orderPrices: Record<string, bigint> = {
+  'ord-fast-42': 250_000n, // 0.25 USDC
+  'ord-deep-99': 1_000_000n, // 1.00 USDC
+};
+const orderFromRequest = (req: Request): string | undefined =>
+  new URL(req.url).searchParams.get('order') ?? undefined;
 
 app.post(
   '/v1/completions',
   withCryptoSlip({
     publicClient,
-    merchantAddress: '0xe320C281c86079eA85f2Bc67864E873A61D551E3', // Watch-only cold Safe!
+    replayStore,
+    singleProcess: true, // Omit when passing a durable `scope: 'shared'` replayStore
+    merchantAddress: MERCHANT_SAFE,
     asset: 'USDC',
-    minNetAmount: 250_000n, // Requires >= 0.25 USDC net settlement
+    minNetAmount: 250_000n,
+    resolveMinNetAmount: (req) => {
+      const orderId = orderFromRequest(req);
+      return (orderId && orderPrices[orderId]) || 250_000n;
+    },
+    resolveOrderId: orderFromRequest,
     requireNoTakeBack: true,
     merchantLabel: 'Inference API',
   }),
   async (c) => {
     const settlement = c.get('cryptoSlip');
-    const response = Response.json({
+
+    // Optional: issue at most one on-chain-verified refund slip and place `refund.slipUrl` in the JSON body
+    const refundOutcome = await issueRefundSlip({
+      settlement,
+      usedNetAmount: 100_000n,
+      publicClient,
+      replayStore,
+      source: {
+        kind: 'mint',
+        mintRefundSlip: async ({ refundDelta, asset, vault, cancelLockedUntil }) =>
+          mintMerchantRefundSlip({ refundDelta, asset, vault, cancelLockedUntil }),
+      },
+      onRefundIssued: async (refund) => saveSlipKeys({ kind: 'refund', ...refund }),
+    });
+
+    return Response.json({
       ok: true,
       settledNet: settlement.receipt.netAmount,
       txHash: settlement.receipt.txHash,
+      paymentKey: settlement.paymentKey,
+      refundSlipUrl: refundOutcome.issued ? refundOutcome.refund.slipUrl : null,
       output: 'Verified completion result',
-    });
-
-    // Optional: attach an X-Payment-Refund-Slip header when metered usage is under pre-paid amount
-    return await attachRefundSlipHeader(response, {
-      paidNetAmount: settlement.netAmount,
-      usedNetAmount: 100_000n,
-      refundSlipUrl: '<YOUR_SLIP_URL>',
     });
   },
 );
@@ -217,46 +321,98 @@ const { webUrl } = encodeSlipUrl({
 
 ---
 
-### 5. Signed Payment Receipt Creation & 1-RPC On-Chain Verification
+### 5. Verified Payment Receipts, Once-Only Redemption & Printable HTML
 
-Produce portable, tamper-evident `PaymentReceiptBundleV1` proofs (`JSON`, `CSV`, or self-contained printable HTML) and verify exact Base Mainnet settlement without trusting a third-party facilitator database.
+Produce portable, tamper-evident `PaymentReceiptBundleV1` proofs (`JSON`, `CSV`, or self-contained printable HTML) with `issueVerifiedPaymentReceipt`. Use `verifyPaymentReceiptOnChain` for stateless chain facts, and `redeemPaymentReceipt` with a `PaymentReplayStore` to enforce once-only delivery.
 
 ```ts
 import { createPublicClient, http } from 'viem';
 import { base } from 'viem/chains';
+import { createInMemoryPaymentReplayStore } from '@cryptoslip/sdk/replayStore';
 import {
-  createSignedPaymentReceipt,
+  issueVerifiedPaymentReceipt,
   verifyPaymentReceiptOnChain,
+  redeemPaymentReceipt,
   renderPrintableReceiptHtml,
 } from '@cryptoslip/sdk/receipts';
 
 const publicClient = createPublicClient({ chain: base, transport: http('https://mainnet.base.org') });
+const replayStore = createInMemoryPaymentReplayStore();
+const MERCHANT = '0x1111111111111111111111111111111111111199';
 
-const bundle = await createSignedPaymentReceipt({
+const { bundle } = await issueVerifiedPaymentReceipt(publicClient, {
   vault: 'v33',
   slipId: '1024',
   txHash: ('0x' + 'ab'.repeat(32)) as `0x${string}`,
-  blockNumber: 28_500_000,
-  blockTimestamp: 1_795_000_000,
   settlementType: 'split_pay',
   asset: 'USDC',
-  grossAmount: '5025126',
-  feeAmount: '25126',
-  netAmount: '5000000',
-  recipient: '0x1111111111111111111111111111111111111199',
+  recipient: MERCHANT,
   merchantLabel: 'Acme Cloud',
   orderId: 'ord_9912',
 });
 
-const verification = await verifyPaymentReceiptOnChain(publicClient, bundle);
-if (verification.valid) {
-  const printableHtml = renderPrintableReceiptHtml(bundle);
+// Stateless chain verification (requires expectedRecipient and expectedAsset whenever minNetAmount is set)
+const verification = await verifyPaymentReceiptOnChain(publicClient, bundle, {
+  expectedRecipient: MERCHANT,
+  expectedAsset: 'USDC',
+  minNetAmount: 5_000_000n,
+});
+
+// Deliver once using a shared PaymentReplayStore
+const redeemed = await redeemPaymentReceipt(publicClient, bundle, {
+  expectedRecipient: MERCHANT,
+  expectedAsset: 'USDC',
+  minNetAmount: 5_000_000n,
+  replayStore,
+});
+if (redeemed.status === 'redeemed') {
+  const printableHtml = renderPrintableReceiptHtml(bundle, verification);
   console.log('Verified Base settlement receipt HTML length:', printableHtml.length);
 }
 ```
 
 ---
 
+## Upgrading to 2.0
+
+Every breaking change in the 2.0 paywall and receipt release:
+
+- **M1:** `verifyPaymentReceiptOnChain` requires `expectedRecipient` (`EXPECTED_RECIPIENT_REQUIRED`).
+- **M2:** Setting `minNetAmount` requires `expectedAsset` (`MIN_AMOUNT_NEEDS_ASSET`).
+- **M3:** `keep` and `mint` bundles are refused as payments (`NOT_A_PAYMENT`); explicit `allowedSettlementTypes` opt-in returns `isPayment: false` with no amounts or `paymentKey`.
+- **M4:** `requireIssuerSignature` and `expectedOrderId` require a pinned `expectedIssuer`; `issuerVerified` is returned only when `expectedIssuer` is pinned.
+- **M5:** Verification clients must implement `getChainId`, `getBlock`, `readContract` (plus `getTransaction` for ETH direct transfers and `getBlockNumber` when `minConfirmations > 0`).
+- **M6:** Receipts whose gross/fee contradict Base logs, combine receipts naming a non-first consumed slip, or direct receipts counting vault/router payouts are refused.
+- **M7:** Verification refusals carry a stable machine-readable `code` field; branch on `code` instead of `reason`.
+- **M8:** `withCryptoSlip` / `createCryptoSlipTollbooth` returns `503 replay_store_required` until given a `scope: 'shared'` `replayStore` or `singleProcess: true`.
+- **M9:** `SlipReplayGuard`, `ReplayAcquireOutcome`, and `config.replayGuard` are replaced by `PaymentReplayStore` (`@cryptoslip/sdk/replayStore`); `maxSettledCacheEntries` is ignored.
+- **M10:** `verifySettledTxOnChain` is removed (`false` throws `TollboothConfigError`); Paths A and B always confirm settlement on Base before serving.
+- **M11:** Path C (`X-Payment-Tx`) requires `X-Payment-Payer` + `X-Payment-Payer-Signature` (use `signPaymentProof`) and rejects proofs older than `maxProofAgeSec` (default 1 hour) or older than `replayStore.retainedSinceSec`.
+- **M12:** `X-Order-Id` never names an order; set `resolveOrderId` (conflicting headers return `400`, values restricted to 1–64 printable ASCII chars excluding `" < > \`).
+- **M13:** Malformed request input returns `400` with fixed messages and `code`; pricing hook errors return `500` and raw errors go only to `onError`.
+- **M14:** The Express/Node adapter no longer parses `Host` or `X-Forwarded-Proto` into `request.url` and returns `405` on unsupported methods; read the `host` header directly if needed.
+- **M15:** Paid answers carry `Cache-Control: private, no-store` and an expanded `Vary` header so shared caches never serve paid content.
+- **M16:** `attachRefundSlipHeader` requires 2.0 `IssueRefundSlipOptions` (`settlement`, `usedNetAmount`, `publicClient`, `replayStore`, `source`, `onRefundIssued`) and omits claim links from headers by default; prefer `issueRefundSlip` and place `refund.slipUrl` in the response body.
+- **M17:** `renderPrintableReceiptHtml(bundle)` displays `"Not checked on chain"` and `"Stated amount"` unless passed a matching `verification` result.
+- **M18:** `formatReceiptsCsv` throws `ReceiptExportError('DUPLICATE_TRANSACTION')` on duplicate `(txHash, recipient)` rows unless `{ allowSameTransaction: true }` is passed.
+
+---
+
 ## Out-of-Context Agent Firewall (`@cryptoslip/sdk/policy`)
 
 Wrap any `SlipSigner` with `createPolicyGuardedSigner` to enforce deterministic per-call caps, sliding-window rate limits, protocol contract denylists, canonical `NARALiquidityHookV5` swap verification, and output secret scrubbing (`redactSecretsFromToolOutput`) before signing. For a turnkey Model Context Protocol stdio server, see [`@cryptoslip/mcp`](../mcp/README.md).
+
+### Scrubbing secrets from tool output
+
+`redactSecretsFromToolOutput` (and `BoundedAgentPolicy.redactOutput`) removes every claim-secret text form listed in `CLAIM_SECRET_TEXT_FORMS` (`link.ts`): long `_k`, `_s` and `_z` payload parts, compact `k=`, `s=`, `z=` links, `seal=` / `l=`, `code=`, `vk=`, `en=` (also with percent-encoded names), the 69-byte binary payload as hex or base64, and any bare 64-hex value. The same list drives the link checks (`containsClaimKey`, `requiresFragmentOnlyTransport`) and the relay client's refusal to send a body that holds a secret. A string that still holds a secret after URL decoding is replaced whole.
+
+A bare 64-hex value looks exactly like a private key, so transaction hashes inside text (a CSV row, a printable receipt, a log line) are removed too. Name the public values your own code produced to keep exactly those:
+
+```typescript
+const out = redactSecretsFromToolOutput(
+  { csvRow: formatReceiptCsvRow(bundle), html: renderPrintableReceiptHtml(bundle) },
+  { publicHexValues: [bundle.txHash] }, // case and 0x do not matter
+);
+```
+
+Every other 64-hex value is still removed, and a named value under a secret field name (`privateKey`, `claimKey`, ...) or in a key position (`_k<hex>`) is still removed. Never fill `publicHexValues` from text that a model, a payer or a merchant chose.

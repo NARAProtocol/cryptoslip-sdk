@@ -43,6 +43,7 @@ import {
   type SlipStatusCode,
   type VaultTag,
 } from './constants.js';
+import { redactClaimSecretText } from './link.js';
 import {
   encodeSimple7702Calls,
   executeGaslessTransport,
@@ -59,6 +60,7 @@ import {
 export type { BaseCompatiblePublicClient, BaseCompatibleWalletClient } from './paymaster.js';
 import {
   computePermitDeadline,
+  deriveChildSlipKey,
   deriveNextSlipHolderKey,
   deriveSplitChangeSlipKey,
   packPermitWithReferralConsent,
@@ -82,6 +84,168 @@ export class SlipOperationError extends Error {
     super(message);
     this.name = 'SlipOperationError';
   }
+}
+
+// Text from a relay, bundler or wallet is put into our own messages. We do not control that text,
+// so every claim-secret form in CLAIM_SECRET_TEXT_FORMS (keys, seals, salts, codes, bare 64-hex) is
+// stripped using the shared link.ts scrubber before it enters an error message.
+function describeErrorWithoutKeys(err: unknown): string {
+  let text: string;
+  try {
+    text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  } catch {
+    text = 'unknown error';
+  }
+  return redactClaimSecretText(text);
+}
+
+export type SlipOperationKind = 'keep' | 'split' | 'combine';
+
+/**
+ * Thrown by `keepSlip`, `splitAndPay` and `combineSlips` when something fails after a signed permit
+ * was handed to the transport (relay, paymaster or wallet). The permit names a new key that the SDK
+ * made, and it may land on chain even after an error (`relayer = address(0)`, valid until its
+ * deadline). The new key is on this error so that the caller still holds it.
+ *
+ * `newPrivateKey` and `completedBatches` are non-enumerable: logging or serialising the error does not
+ * print a key. `definitePreBroadcast` is `true` only when NOTHING in the call moved money on chain
+ * (no earlier combine batches completed) AND no tier was tried or the relay's JSON answer reported
+ * `preBroadcast: true`. For `combine`, `failedBatchDefinitePreBroadcast` reports the failed batch
+ * alone. Never drop a key before `deadline` has passed, even when `definitePreBroadcast` is true.
+ */
+export class OperationOutcomeUnknownError extends Error {
+  readonly operation: SlipOperationKind;
+  readonly vault: VaultTag;
+  /** The slip the operation spends; for `combine`, the first slip of the failed batch. */
+  readonly slipId: bigint;
+  /** Every slip the failed operation (or combine batch) spends. */
+  readonly slipIds: readonly bigint[];
+  /** Address of the new claim key (keep) or change key (split, combine); the zero address when there is no change. */
+  readonly newSigner: Address;
+  /** Private key of `newSigner`, absent when there is no change. Non-enumerable. */
+  declare readonly newPrivateKey?: Hex;
+  /**
+   * `true` only when no earlier combine batch moved money AND the permit of the failed operation
+   * never left this process or the relay reported in JSON that it sent nothing (`preBroadcast: true`).
+   * The permit is open (`relayer = address(0)`), so keep the key until `deadline` has passed even then.
+   */
+  readonly definitePreBroadcast: boolean;
+  /** combine only: whether the failed batch itself was pre-broadcast, independent of earlier completed batches. */
+  readonly failedBatchDefinitePreBroadcast?: boolean;
+  /** Permit deadline (unix seconds) of the failed operation/batch when a permit was signed. */
+  readonly deadline?: bigint;
+  /** Set when the transport returned a hash and a later step failed. */
+  readonly txHash?: Hex;
+  /** combine only: index of the failed batch (0-based) and the number of planned batches. */
+  readonly batchIndex?: number;
+  readonly batchCount?: number;
+  /** combine only: the batches that completed before this one, with their change keys. Non-enumerable. */
+  declare readonly completedBatches: readonly ExecutedCombineBatchResult[];
+
+  constructor(params: {
+    operation: SlipOperationKind;
+    vault: VaultTag;
+    slipIds: readonly bigint[];
+    newSigner: Address;
+    newPrivateKey?: Hex;
+    definitePreBroadcast: boolean;
+    deadline?: bigint;
+    txHash?: Hex;
+    batchIndex?: number;
+    batchCount?: number;
+    completedBatches?: readonly ExecutedCombineBatchResult[];
+    cause: unknown;
+  }) {
+    const slipId = params.slipIds[0] ?? 0n;
+    const completed = params.completedBatches ?? [];
+    const failedBatchPreBroadcast = params.definitePreBroadcast;
+    // Whenever earlier combine batches already landed on chain, the call as a whole moved money.
+    const overallDefinitePreBroadcast = completed.length === 0 && failedBatchPreBroadcast;
+    const what =
+      params.operation === 'combine'
+        ? `combineSlips batch ${(params.batchIndex ?? 0) + 1} of ${params.batchCount ?? 1} (slip #${slipId.toString()} first)`
+        : `${params.operation === 'keep' ? 'keepSlip' : 'splitAndPay'} for slip #${slipId.toString()}`;
+    const state =
+      completed.length > 0
+        ? failedBatchPreBroadcast
+          ? 'this batch was not sent (or the relay reported it sent nothing), but earlier batches already moved money on chain'
+          : 'this batch permit was handed to the transport and may already be on chain, and earlier batches already moved money on chain'
+        : overallDefinitePreBroadcast
+          ? 'nothing was sent (or the relay reported that it sent nothing)'
+          : 'its permit was handed to the transport and may already be on chain';
+    const keys = params.newPrivateKey
+      ? 'The new key is on this error (error.newPrivateKey); store it until the permit deadline passes before you retry.'
+      : 'This operation made no new key.';
+    const earlier =
+      completed.length > 0
+        ? ` ${completed.length} earlier batch(es) completed; their tx hashes and change keys are on error.completedBatches.`
+        : '';
+    super(
+      `${what} failed (${describeErrorWithoutKeys(params.cause)}); ${state}. ${keys}${earlier}`,
+    );
+    this.name = 'OperationOutcomeUnknownError';
+    this.operation = params.operation;
+    this.vault = params.vault;
+    this.slipId = slipId;
+    this.slipIds = [...params.slipIds];
+    this.newSigner = params.newSigner;
+    this.definitePreBroadcast = overallDefinitePreBroadcast;
+    if (params.operation === 'combine') {
+      this.failedBatchDefinitePreBroadcast = failedBatchPreBroadcast;
+    }
+    if (params.deadline !== undefined) this.deadline = params.deadline;
+    if (params.txHash !== undefined) this.txHash = params.txHash;
+    if (params.batchIndex !== undefined) this.batchIndex = params.batchIndex;
+    if (params.batchCount !== undefined) this.batchCount = params.batchCount;
+    Object.defineProperty(this, 'newPrivateKey', { value: params.newPrivateKey, enumerable: false });
+    Object.defineProperty(this, 'completedBatches', { value: [...completed], enumerable: false });
+    Object.defineProperty(this, 'cause', { value: params.cause, enumerable: false, configurable: true, writable: true });
+  }
+
+  /** Key-free JSON (bigints as strings), so `JSON.stringify(error)` works and prints no key. */
+  toJSON(): Record<string, unknown> {
+    return {
+      name: this.name,
+      message: this.message,
+      operation: this.operation,
+      vault: this.vault,
+      slipId: this.slipId.toString(),
+      slipIds: this.slipIds.map((id) => id.toString()),
+      newSigner: this.newSigner,
+      definitePreBroadcast: this.definitePreBroadcast,
+      ...(this.failedBatchDefinitePreBroadcast !== undefined
+        ? { failedBatchDefinitePreBroadcast: this.failedBatchDefinitePreBroadcast }
+        : {}),
+      ...(this.deadline !== undefined ? { deadline: this.deadline.toString() } : {}),
+      ...(this.txHash !== undefined ? { txHash: this.txHash } : {}),
+      ...(this.batchIndex !== undefined ? { batchIndex: this.batchIndex } : {}),
+      ...(this.batchCount !== undefined ? { batchCount: this.batchCount } : {}),
+      completedBatches: this.completedBatches.map((b) => ({
+        txHash: b.txHash,
+        consumedSlipIds: b.consumedSlipIds.map((id) => id.toString()),
+        newChangeSigner: b.newChangeSigner,
+      })),
+    };
+  }
+}
+
+// Counts the transport attempts whose outcome is unknown. A send attempt adds one; an answer that
+// proves the attempt sent nothing (the relay's own `preBroadcast: true`) takes it off again.
+function trackSendAttempts(): {
+  onSendAttempt: () => void;
+  onSendNotSent: () => void;
+  nothingSent: () => boolean;
+} {
+  let unsure = 0;
+  return {
+    onSendAttempt: () => {
+      unsure += 1;
+    },
+    onSendNotSent: () => {
+      if (unsure > 0) unsure -= 1;
+    },
+    nothingSent: () => unsure === 0,
+  };
 }
 
 /**
@@ -484,6 +648,7 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
         slipId,
         state.claimSigner,
         forbidden,
+        state.nonce,
       );
       newClaimSigner = getAddress(privateKeyToAccount(newClaimPrivateKey).address);
     } else {
@@ -566,27 +731,46 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
       ...(consentSig ? { referralConsentSignature: consentSig } : {}),
     };
 
-    const transportRes = await executeGaslessTransport({
-      mode: options.mode,
-      telegramInitData: options.telegramInitData,
-      partnerKey: options.partnerKey,
-      relayClient: options.relayClient,
-      // Edge Relay only sponsors 1st Keep (`!alreadyKeptOrSelfCreated`)
-      ...(alreadyKeptOrSelfCreated
-        ? {}
-        : { relayPath: '/api/relay/accept', relayBody }),
-      operationKind: options.isBootKeep ? 'boot_keep' : 'keep',
-      estimatedUsdMicro: estimateAssetUsdMicro(state.amount, state.asset),
-      calls: [{ to: state.vaultAddress, data: callData }],
-      publicClient,
-      paymasterSignerKey: options.paymasterSignerKey,
-      bundlerUrls: options.bundlerUrls,
-      bundlerFetch: options.bundlerFetch,
-      walletClient: options.walletClient,
-      directBroadcast: options.directBroadcast,
-      allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
-      onStatus: options.onStatus,
-    });
+    // From here on the signed permit names the new key. If the transport throws, the permit may
+    // still land, so the key goes back to the caller on the error instead of being dropped.
+    const sends = trackSendAttempts();
+    let transportRes: Awaited<ReturnType<typeof executeGaslessTransport>>;
+    try {
+      transportRes = await executeGaslessTransport({
+        mode: options.mode,
+        telegramInitData: options.telegramInitData,
+        partnerKey: options.partnerKey,
+        relayClient: options.relayClient,
+        // Edge Relay only sponsors 1st Keep (`!alreadyKeptOrSelfCreated`)
+        ...(alreadyKeptOrSelfCreated
+          ? {}
+          : { relayPath: '/api/relay/accept', relayBody }),
+        operationKind: options.isBootKeep ? 'boot_keep' : 'keep',
+        estimatedUsdMicro: estimateAssetUsdMicro(state.amount, state.asset),
+        calls: [{ to: state.vaultAddress, data: callData }],
+        publicClient,
+        paymasterSignerKey: options.paymasterSignerKey,
+        bundlerUrls: options.bundlerUrls,
+        bundlerFetch: options.bundlerFetch,
+        walletClient: options.walletClient,
+        directBroadcast: options.directBroadcast,
+        allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
+        onStatus: options.onStatus,
+        onSendAttempt: sends.onSendAttempt,
+        onSendNotSent: sends.onSendNotSent,
+      });
+    } catch (err) {
+      throw new OperationOutcomeUnknownError({
+        operation: 'keep',
+        vault,
+        slipIds: [slipId],
+        newSigner: newClaimSigner,
+        newPrivateKey: newClaimPrivateKey,
+        definitePreBroadcast: sends.nothingSent(),
+        deadline,
+        cause: err,
+      });
+    }
 
     return {
       txHash: transportRes.txHash,
@@ -1006,21 +1190,39 @@ export async function splitAndPay(options: SplitAndPayOptions): Promise<SplitAnd
         newChangePrivateKey = pk;
         newChangeSigner = addr;
       } else if (options.recoveryMasterKey) {
-        const candidate = deriveSplitChangeSlipKey(options.recoveryMasterKey, vault, slipId);
-        const candidateAddr = getAddress(privateKeyToAccount(candidate).address);
-        if (!forbiddenLower.has(candidateAddr.toLowerCase())) {
-          newChangePrivateKey = candidate;
-          newChangeSigner = candidateAddr;
-        } else {
-          newChangePrivateKey = deriveNextSlipHolderKey(
-            options.recoveryMasterKey,
-            vault,
-            slipId,
-            state.claimSigner,
-            forbidden,
-          );
-          newChangeSigner = getAddress(privateKeyToAccount(newChangePrivateKey).address);
+        let pickedKey: Hex | null = null;
+        let pickedAddr: Address | null = null;
+        if (isV32ProtocolVault(vault)) {
+          for (let outIdx = 0; outIdx <= 1; outIdx++) {
+            const c = deriveChildSlipKey(options.recoveryMasterKey, vault, slipId, 'split_change', outIdx);
+            const a = getAddress(privateKeyToAccount(c).address);
+            if (!forbiddenLower.has(a.toLowerCase())) {
+              pickedKey = c;
+              pickedAddr = a;
+              break;
+            }
+          }
         }
+        if (!pickedKey || !pickedAddr) {
+          const candidate = deriveSplitChangeSlipKey(options.recoveryMasterKey, vault, slipId);
+          const candidateAddr = getAddress(privateKeyToAccount(candidate).address);
+          if (!forbiddenLower.has(candidateAddr.toLowerCase())) {
+            pickedKey = candidate;
+            pickedAddr = candidateAddr;
+          } else {
+            pickedKey = deriveNextSlipHolderKey(
+              options.recoveryMasterKey,
+              vault,
+              slipId,
+              state.claimSigner,
+              forbidden,
+              isV32ProtocolVault(vault) ? state.nonce : undefined,
+            );
+            pickedAddr = getAddress(privateKeyToAccount(pickedKey).address);
+          }
+        }
+        newChangePrivateKey = pickedKey;
+        newChangeSigner = pickedAddr;
       } else {
         const fresh = generateFreshNonCollidingKey(forbidden);
         newChangePrivateKey = fresh.privateKey;
@@ -1075,72 +1277,93 @@ export async function splitAndPay(options: SplitAndPayOptions): Promise<SplitAnd
       signature,
     };
 
-    const transportRes = await executeGaslessTransport({
-      mode: options.mode,
-      telegramInitData: options.telegramInitData,
-      partnerKey: options.partnerKey,
-      relayClient: options.relayClient,
-      // Edge relay sponsors partial splits (`changeReceiver == vault && newChangeSigner != 0`); full-cash dust sweeps use cash/paymaster/direct
-      ...(expectedChange > 0n ? { relayPath: '/api/relay/split', relayBody } : {}),
-      operationKind: 'split',
-      estimatedUsdMicro: estimateAssetUsdMicro(effectivePayment, state.asset),
-      calls: [{ to: state.vaultAddress, data: callData }],
-      publicClient,
-      paymasterSignerKey: options.paymasterSignerKey,
-      bundlerUrls: options.bundlerUrls,
-      bundlerFetch: options.bundlerFetch,
-      walletClient: options.walletClient,
-      directBroadcast: options.directBroadcast,
-      allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
-      onStatus: options.onStatus,
-    });
+    // From here on the signed permit names the new change key. Any failure, in the transport or in
+    // the receipt reading after it, hands that key back on the error instead of dropping it.
+    const sends = trackSendAttempts();
+    let sentTxHash: Hex | undefined;
+    try {
+      const transportRes = await executeGaslessTransport({
+        mode: options.mode,
+        telegramInitData: options.telegramInitData,
+        partnerKey: options.partnerKey,
+        relayClient: options.relayClient,
+        // Edge relay sponsors partial splits (`changeReceiver == vault && newChangeSigner != 0`); full-cash dust sweeps use cash/paymaster/direct
+        ...(expectedChange > 0n ? { relayPath: '/api/relay/split', relayBody } : {}),
+        operationKind: 'split',
+        estimatedUsdMicro: estimateAssetUsdMicro(effectivePayment, state.asset),
+        calls: [{ to: state.vaultAddress, data: callData }],
+        publicClient,
+        paymasterSignerKey: options.paymasterSignerKey,
+        bundlerUrls: options.bundlerUrls,
+        bundlerFetch: options.bundlerFetch,
+        walletClient: options.walletClient,
+        directBroadcast: options.directBroadcast,
+        allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
+        onStatus: options.onStatus,
+        onSendAttempt: sends.onSendAttempt,
+        onSendNotSent: sends.onSendNotSent,
+      });
+      sentTxHash = transportRes.txHash;
 
-    let changeSlipId: bigint | null = null;
-    let finalChangeAmount = expectedChange;
+      let changeSlipId: bigint | null = null;
+      let finalChangeAmount = expectedChange;
 
-    if (expectedChange > 0n) {
-      const receipt = await publicClient
-        .waitForTransactionReceipt({ hash: transportRes.txHash })
-        .catch(() => null);
-      if (receipt?.logs) {
-        for (const log of receipt.logs) {
-          if (log.address.toLowerCase() !== state.vaultAddress.toLowerCase()) continue;
-          try {
-            const parsed = decodeEventLog({
-              abi: CRYPTO_SLIP_VAULT_V32_ABI,
-              data: log.data,
-              topics: log.topics as [Hex, ...Hex[]],
-            });
-            if (parsed.eventName === 'SlipSplitAndPaid' && parsed.args.originalSlipId === slipId) {
-              changeSlipId = parsed.args.changeSlipId;
-              finalChangeAmount = parsed.args.changeAmount;
-              break;
+      if (expectedChange > 0n) {
+        const receipt = await publicClient
+          .waitForTransactionReceipt({ hash: transportRes.txHash })
+          .catch(() => null);
+        if (receipt?.logs) {
+          for (const log of receipt.logs) {
+            if (log.address.toLowerCase() !== state.vaultAddress.toLowerCase()) continue;
+            try {
+              const parsed = decodeEventLog({
+                abi: CRYPTO_SLIP_VAULT_V32_ABI,
+                data: log.data,
+                topics: log.topics as [Hex, ...Hex[]],
+              });
+              if (parsed.eventName === 'SlipSplitAndPaid' && parsed.args.originalSlipId === slipId) {
+                changeSlipId = parsed.args.changeSlipId;
+                finalChangeAmount = parsed.args.changeAmount;
+                break;
+              }
+            } catch {
+              // ignore non-matching log
             }
-          } catch {
-            // ignore non-matching log
           }
         }
       }
+
+      const feeUnits = computeProtocolFeeCeiling(effectivePayment);
+      const netMerchantAmount = effectivePayment > feeUnits ? effectivePayment - feeUnits : 0n;
+
+      return {
+        txHash: transportRes.txHash,
+        parentSlipId: slipId,
+        changeSlipId,
+        ...(newChangePrivateKey ? { newChangePrivateKey } : {}),
+        newChangeSigner,
+        merchant,
+        asset: state.asset,
+        grossPaymentAmount: effectivePayment,
+        feeUnits,
+        netMerchantAmount,
+        changeAmount: finalChangeAmount,
+        routedFullCashOnDust: resolution.routedFullCashOnDust,
+        transportTier: transportRes.tier,
+      };
+    } catch (err) {
+      throw new OperationOutcomeUnknownError({
+        operation: 'split',
+        vault,
+        slipIds: [slipId],
+        newSigner: newChangeSigner,
+        ...(newChangePrivateKey ? { newPrivateKey: newChangePrivateKey } : {}),
+        definitePreBroadcast: sends.nothingSent() && sentTxHash === undefined,
+        deadline,
+        ...(sentTxHash !== undefined ? { txHash: sentTxHash } : {}),
+        cause: err,
+      });
     }
-
-    const feeUnits = computeProtocolFeeCeiling(effectivePayment);
-    const netMerchantAmount = effectivePayment > feeUnits ? effectivePayment - feeUnits : 0n;
-
-    return {
-      txHash: transportRes.txHash,
-      parentSlipId: slipId,
-      changeSlipId,
-      ...(newChangePrivateKey ? { newChangePrivateKey } : {}),
-      newChangeSigner,
-      merchant,
-      asset: state.asset,
-      grossPaymentAmount: effectivePayment,
-      feeUnits,
-      netMerchantAmount,
-      changeAmount: finalChangeAmount,
-      routedFullCashOnDust: resolution.routedFullCashOnDust,
-      transportTier: transportRes.tier,
-    };
   });
 }
 
@@ -1340,6 +1563,35 @@ export interface CombineSlipsOptions extends SharedTransportExecutionOptions {
   chainTimestampSec?: bigint | number;
   ttlSeconds?: number;
   mutex?: SlipMutex;
+  /**
+   * Write-ahead hook, called once per planned batch with that batch's new change key BEFORE its
+   * permits are signed or sent. Store the key durably here. If it throws, that batch is not sent
+   * (and batches already done are on the thrown error).
+   */
+  onBeforeBroadcast?: (batch: CombineBatchBeforeBroadcast) => Promise<void> | void;
+}
+
+/**
+ * Where a combine batch's change key comes from:
+ * - `'derived'`: from `recoveryMasterKey`, so the recovery scan can find it again;
+ * - `'random_after_collision'`: `recoveryMasterKey` was given, but the derived address was forbidden
+ *   for this batch, so a random key is used and only the hook, the result or the error holds it;
+ * - `'random'`: no `recoveryMasterKey`; only the hook, the result or the error holds it.
+ */
+export type CombineChangeKeySource = 'derived' | 'random' | 'random_after_collision';
+
+export interface CombineBatchBeforeBroadcast {
+  readonly batchIndex: number;
+  readonly batchCount: number;
+  readonly bucketKey: string;
+  readonly vault: VaultTag;
+  readonly consumedSlipIds: readonly bigint[];
+  readonly newChangePrivateKey?: Hex;
+  readonly newChangeSigner: Address;
+  /** `null` when the batch makes no change slip. */
+  readonly changeKeySource: CombineChangeKeySource | null;
+  readonly paymentAmount: bigint;
+  readonly expectedChangeAmount: bigint;
 }
 
 export interface ExecutedCombineBatchResult {
@@ -1349,6 +1601,8 @@ export interface ExecutedCombineBatchResult {
   readonly changeSlipId: bigint | null;
   readonly newChangePrivateKey?: Hex;
   readonly newChangeSigner: Address;
+  /** Absent when the batch made no change slip. */
+  readonly changeKeySource?: CombineChangeKeySource;
   readonly paymentAmount: bigint;
   readonly expectedChangeAmount: bigint;
   readonly transportTier: GaslessTransportTier;
@@ -1443,184 +1697,236 @@ export async function combineSlips(options: CombineSlipsOptions): Promise<Combin
     const asset = loaded[0]!.asset;
     const minUnits = minSlipAmount(asset, vault);
     const executedBatches: ExecutedCombineBatchResult[] = [];
+    const batchCount = plan.batches.length;
 
-    for (const batch of plan.batches) {
-      const batchPayment = requestedPayment;
-      const merchant =
-        batchPayment > 0n
-          ? options.merchant
-            ? getAddress(options.merchant)
-            : (() => {
-                throw new SlipOperationError('merchant address is required when paymentAmount > 0n.');
-              })()
-          : ZERO_ADDRESS;
-
-      if (batchPayment > 0n && BLOCKED_PAYMENT_TARGETS.has(merchant.toLowerCase())) {
-        throw new SlipOperationError(`Merchant ${merchant} is a blocked destination.`);
-      }
-      if (batchPayment > batch.totalAmount) {
-        throw new SlipOperationError('paymentAmount exceeds total input slip amount.');
-      }
-
-      const rawRemainder = batch.totalAmount - batchPayment;
-      const expectedChange =
-        batchPayment === 0n
-          ? batch.totalAmount - computeProtocolFeeCeiling(batch.totalAmount)
-          : rawRemainder;
-
-      if (batchPayment === 0n && expectedChange < minUnits) {
-        throw new SlipOperationError(
-          `Combined net slip (${expectedChange.toString()}) would fall below minimum (${minUnits.toString()}).`,
-        );
-      }
-      if (batchPayment > 0n && (batchPayment < minUnits || (rawRemainder > 0n && rawRemainder < minUnits))) {
-        throw new DustCliffError({
-          slipAmount: batch.totalAmount,
-          paymentAmount: batchPayment,
-          remainder: rawRemainder,
-          minRequiredChange: minUnits,
-          asset,
-          vault,
-        });
-      }
-
-      const forbidden = [
-        merchant,
-        ...(options.userMainWallet ? [options.userMainWallet] : []),
-        ...batch.slips.flatMap((s) => [s.state.creator, s.state.claimSigner, s.state.refundBeneficiary]),
-      ];
-
-      let changeReceiver: Address = ZERO_ADDRESS;
+    for (let batchIndex = 0; batchIndex < batchCount; batchIndex++) {
+      const batch = plan.batches[batchIndex]!;
+      const batchSlipIds = batch.slips.map((s) => s.slipId);
       let newChangeSigner: Address = ZERO_ADDRESS;
       let newChangePrivateKey: Hex | undefined;
+      let handedToTransport = false;
+      const sends = trackSendAttempts();
+      let sentTxHash: Hex | undefined;
+      let batchDeadline: bigint | undefined;
+      try {
+        const batchPayment = requestedPayment;
+        const merchant =
+          batchPayment > 0n
+            ? options.merchant
+              ? getAddress(options.merchant)
+              : (() => {
+                  throw new SlipOperationError('merchant address is required when paymentAmount > 0n.');
+                })()
+            : ZERO_ADDRESS;
 
-      if (expectedChange > 0n) {
-        changeReceiver = vaultAddress(vault);
-        if (options.recoveryMasterKey) {
-          const anchorId = batch.slips[0]!.slipId;
-          const cand = deriveSplitChangeSlipKey(options.recoveryMasterKey, vault, anchorId);
-          const candAddr = getAddress(privateKeyToAccount(cand).address);
-          const forbiddenSet = new Set(forbidden.map((a) => a.toLowerCase()));
-          if (!forbiddenSet.has(candAddr.toLowerCase())) {
-            newChangePrivateKey = cand;
-            newChangeSigner = candAddr;
+        if (batchPayment > 0n && BLOCKED_PAYMENT_TARGETS.has(merchant.toLowerCase())) {
+          throw new SlipOperationError(`Merchant ${merchant} is a blocked destination.`);
+        }
+        if (batchPayment > batch.totalAmount) {
+          throw new SlipOperationError('paymentAmount exceeds total input slip amount.');
+        }
+
+        const rawRemainder = batch.totalAmount - batchPayment;
+        const expectedChange =
+          batchPayment === 0n
+            ? batch.totalAmount - computeProtocolFeeCeiling(batch.totalAmount)
+            : rawRemainder;
+
+        if (batchPayment === 0n && expectedChange < minUnits) {
+          throw new SlipOperationError(
+            `Combined net slip (${expectedChange.toString()}) would fall below minimum (${minUnits.toString()}).`,
+          );
+        }
+        if (batchPayment > 0n && (batchPayment < minUnits || (rawRemainder > 0n && rawRemainder < minUnits))) {
+          throw new DustCliffError({
+            slipAmount: batch.totalAmount,
+            paymentAmount: batchPayment,
+            remainder: rawRemainder,
+            minRequiredChange: minUnits,
+            asset,
+            vault,
+          });
+        }
+
+        const forbidden = [
+          merchant,
+          ...(options.userMainWallet ? [options.userMainWallet] : []),
+          ...batch.slips.flatMap((s) => [s.state.creator, s.state.claimSigner, s.state.refundBeneficiary]),
+        ];
+
+        let changeReceiver: Address = ZERO_ADDRESS;
+        let changeKeySource: CombineChangeKeySource | null = null;
+
+        if (expectedChange > 0n) {
+          changeReceiver = vaultAddress(vault);
+          if (options.recoveryMasterKey) {
+            const anchorId = batch.slips[0]!.slipId;
+            const cand = deriveSplitChangeSlipKey(options.recoveryMasterKey, vault, anchorId);
+            const candAddr = getAddress(privateKeyToAccount(cand).address);
+            const forbiddenSet = new Set(forbidden.map((a) => a.toLowerCase()));
+            if (!forbiddenSet.has(candAddr.toLowerCase())) {
+              newChangePrivateKey = cand;
+              newChangeSigner = candAddr;
+              changeKeySource = 'derived';
+            } else {
+              // The recovery scan cannot find this key; changeKeySource tells the caller so.
+              const fresh = generateFreshNonCollidingKey(forbidden);
+              newChangePrivateKey = fresh.privateKey;
+              newChangeSigner = fresh.address;
+              changeKeySource = 'random_after_collision';
+            }
           } else {
             const fresh = generateFreshNonCollidingKey(forbidden);
             newChangePrivateKey = fresh.privateKey;
             newChangeSigner = fresh.address;
+            changeKeySource = 'random';
           }
-        } else {
-          const fresh = generateFreshNonCollidingKey(forbidden);
-          newChangePrivateKey = fresh.privateKey;
-          newChangeSigner = fresh.address;
         }
-      }
 
-      const deadline = computePermitDeadline(headTs, ttlSeconds);
-      const batchSlipIds = batch.slips.map((s) => s.slipId);
+        // Write-ahead: the caller stores this batch's change key before it is signed into a permit.
+        await options.onBeforeBroadcast?.({
+          batchIndex,
+          batchCount,
+          bucketKey: batch.bucketKey,
+          vault,
+          consumedSlipIds: batchSlipIds,
+          ...(newChangePrivateKey ? { newChangePrivateKey } : {}),
+          newChangeSigner,
+          changeKeySource,
+          paymentAmount: batchPayment,
+          expectedChangeAmount: expectedChange,
+        });
 
-      const signatures = await Promise.all(
-        batch.slips.map(async (s) => {
-          const signed = await signRearrangePermit(s.signer, {
-            slipId: s.slipId,
-            slipIds: batchSlipIds,
-            paymentAmount: batchPayment,
+        const deadline = computePermitDeadline(headTs, ttlSeconds);
+        batchDeadline = deadline;
+
+        const signatures = await Promise.all(
+          batch.slips.map(async (s) => {
+            const signed = await signRearrangePermit(s.signer, {
+              slipId: s.slipId,
+              slipIds: batchSlipIds,
+              paymentAmount: batchPayment,
+              merchant,
+              changeReceiver,
+              newChangeSigner,
+              nonce: s.state.nonce,
+              deadline,
+              relayer: ZERO_ADDRESS,
+              vault,
+            });
+            return signed.signature;
+          }),
+        );
+
+        const vAddr = vaultAddress(vault);
+        const callData = encodeFunctionData({
+          abi: CRYPTO_SLIP_VAULT_V32_ABI,
+          functionName: 'rearrangeAndPayWithPermits',
+          args: [
+            batchSlipIds,
+            signatures,
+            batchPayment,
             merchant,
             changeReceiver,
             newChangeSigner,
-            nonce: s.state.nonce,
+            ZERO_ADDRESS,
             deadline,
-            relayer: ZERO_ADDRESS,
-            vault,
-          });
-          return signed.signature;
-        }),
-      );
+          ],
+        });
 
-      const vAddr = vaultAddress(vault);
-      const callData = encodeFunctionData({
-        abi: CRYPTO_SLIP_VAULT_V32_ABI,
-        functionName: 'rearrangeAndPayWithPermits',
-        args: [
-          batchSlipIds,
+        const relayBody: Record<string, unknown> = {
+          vault: vAddr,
+          slipIds: batchSlipIds.map((id) => id.toString()),
           signatures,
-          batchPayment,
+          paymentAmount: batchPayment.toString(),
           merchant,
           changeReceiver,
           newChangeSigner,
-          ZERO_ADDRESS,
-          deadline,
-        ],
-      });
+          relayer: ZERO_ADDRESS,
+          deadline: deadline.toString(),
+        };
 
-      const relayBody: Record<string, unknown> = {
-        vault: vAddr,
-        slipIds: batchSlipIds.map((id) => id.toString()),
-        signatures,
-        paymentAmount: batchPayment.toString(),
-        merchant,
-        changeReceiver,
-        newChangeSigner,
-        relayer: ZERO_ADDRESS,
-        deadline: deadline.toString(),
-      };
+        handedToTransport = true;
+        const transportRes = await executeGaslessTransport({
+          mode: options.mode,
+          telegramInitData: options.telegramInitData,
+          partnerKey: options.partnerKey,
+          relayClient: options.relayClient,
+          relayPath: '/api/relay/combine',
+          relayBody,
+          operationKind: 'combine',
+          estimatedUsdMicro: estimateAssetUsdMicro(batch.totalAmount, asset),
+          calls: [{ to: vAddr, data: callData }],
+          publicClient,
+          paymasterSignerKey: options.paymasterSignerKey,
+          bundlerUrls: options.bundlerUrls,
+          bundlerFetch: options.bundlerFetch,
+          walletClient: options.walletClient,
+          directBroadcast: options.directBroadcast,
+          allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
+          onStatus: options.onStatus,
+          onSendAttempt: sends.onSendAttempt,
+          onSendNotSent: sends.onSendNotSent,
+        });
+        sentTxHash = transportRes.txHash;
 
-      const transportRes = await executeGaslessTransport({
-        mode: options.mode,
-        telegramInitData: options.telegramInitData,
-        partnerKey: options.partnerKey,
-        relayClient: options.relayClient,
-        relayPath: '/api/relay/combine',
-        relayBody,
-        operationKind: 'combine',
-        estimatedUsdMicro: estimateAssetUsdMicro(batch.totalAmount, asset),
-        calls: [{ to: vAddr, data: callData }],
-        publicClient,
-        paymasterSignerKey: options.paymasterSignerKey,
-        bundlerUrls: options.bundlerUrls,
-        bundlerFetch: options.bundlerFetch,
-        walletClient: options.walletClient,
-        directBroadcast: options.directBroadcast,
-        allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode,
-        onStatus: options.onStatus,
-      });
-
-      let changeSlipId: bigint | null = null;
-      if (expectedChange > 0n) {
-        const receipt = await publicClient
-          .waitForTransactionReceipt({ hash: transportRes.txHash })
-          .catch(() => null);
-        if (receipt?.logs) {
-          for (const log of receipt.logs) {
-            if (log.address.toLowerCase() !== vAddr.toLowerCase()) continue;
-            try {
-              const parsed = decodeEventLog({
-                abi: CRYPTO_SLIP_VAULT_V32_ABI,
-                data: log.data,
-                topics: log.topics as [Hex, ...Hex[]],
-              });
-              if (parsed.eventName === 'SlipsRearrangedAndPaid') {
-                changeSlipId = parsed.args.changeSlipId;
-                break;
+        let changeSlipId: bigint | null = null;
+        if (expectedChange > 0n) {
+          const receipt = await publicClient
+            .waitForTransactionReceipt({ hash: transportRes.txHash })
+            .catch(() => null);
+          if (receipt?.logs) {
+            for (const log of receipt.logs) {
+              if (log.address.toLowerCase() !== vAddr.toLowerCase()) continue;
+              try {
+                const parsed = decodeEventLog({
+                  abi: CRYPTO_SLIP_VAULT_V32_ABI,
+                  data: log.data,
+                  topics: log.topics as [Hex, ...Hex[]],
+                });
+                if (parsed.eventName === 'SlipsRearrangedAndPaid') {
+                  changeSlipId = parsed.args.changeSlipId;
+                  break;
+                }
+              } catch {
+                // ignore non-matching log
               }
-            } catch {
-              // ignore non-matching log
             }
           }
         }
-      }
 
-      executedBatches.push({
-        bucketKey: batch.bucketKey,
-        consumedSlipIds: batchSlipIds,
-        txHash: transportRes.txHash,
-        changeSlipId,
-        ...(newChangePrivateKey ? { newChangePrivateKey } : {}),
-        newChangeSigner,
-        paymentAmount: batchPayment,
-        expectedChangeAmount: expectedChange,
-        transportTier: transportRes.tier,
-      });
+        executedBatches.push({
+          bucketKey: batch.bucketKey,
+          consumedSlipIds: batchSlipIds,
+          txHash: transportRes.txHash,
+          changeSlipId,
+          ...(newChangePrivateKey ? { newChangePrivateKey } : {}),
+          newChangeSigner,
+          ...(changeKeySource ? { changeKeySource } : {}),
+          paymentAmount: batchPayment,
+          expectedChangeAmount: expectedChange,
+          transportTier: transportRes.tier,
+        });
+      } catch (err) {
+        // The first batch failed before its permits were handed over: nothing of this call can be
+        // on chain, so the error goes out unchanged, as before.
+        if (!handedToTransport && executedBatches.length === 0) throw err;
+        // Otherwise earlier batches are done, or this batch may be. Their keys go back on the error.
+        throw new OperationOutcomeUnknownError({
+          operation: 'combine',
+          vault,
+          slipIds: batchSlipIds,
+          newSigner: newChangeSigner,
+          ...(newChangePrivateKey ? { newPrivateKey: newChangePrivateKey } : {}),
+          definitePreBroadcast: sends.nothingSent() && sentTxHash === undefined,
+          ...(batchDeadline !== undefined ? { deadline: batchDeadline } : {}),
+          ...(sentTxHash !== undefined ? { txHash: sentTxHash } : {}),
+          batchIndex,
+          batchCount,
+          completedBatches: executedBatches,
+          cause: err,
+        });
+      }
     }
 
     return {

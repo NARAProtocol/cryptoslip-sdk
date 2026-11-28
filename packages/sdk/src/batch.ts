@@ -54,6 +54,7 @@ import {
   formatClaimCode,
   generateClaimCode,
   generateCodeSalt,
+  redactClaimSecretText,
   sanitizeSlipNote,
   type SlipLinkMode,
 } from './link.js';
@@ -790,6 +791,67 @@ export class BatchValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'BatchValidationError';
+  }
+}
+
+// Text from a wallet, node or bundler is put into our own messages. We do not control that text,
+// so every claim-secret form in CLAIM_SECRET_TEXT_FORMS (keys, seals, salts, codes, bare 64-hex) is
+// stripped using the shared link.ts scrubber before it enters an error message.
+/** A short, key-free description of an error from outside the SDK. Never throws. */
+function describeErrorWithoutKeys(err: unknown): string {
+  let text: string;
+  try {
+    text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  } catch {
+    text = 'unknown error';
+  }
+  return redactClaimSecretText(text);
+}
+
+/**
+ * Thrown by `executeBatchPayoutSlips` when anything fails after the first transaction was handed to a
+ * wallet client or a bundler. Some slips may already exist on Base, and only the keys in `prepared`
+ * can claim them, so store `prepared` before you retry.
+ *
+ * `prepared`, `mintedSlips` and `receipts` are non-enumerable: logging or serialising the error does
+ * not print a claim key. It extends `BatchValidationError`, so existing `instanceof` checks still hold.
+ */
+export class BatchPayoutIncompleteError extends BatchValidationError {
+  /** Every prepared slip with its claim key or code. Non-enumerable. */
+  declare readonly prepared: PreparedBatchPayout;
+  /** Slips matched in the receipts that confirmed before the failure (may be empty). Non-enumerable. */
+  declare readonly mintedSlips: readonly MintedPayoutSlipRecord[];
+  /** Receipts of the transactions that confirmed before the failure. Non-enumerable. */
+  declare readonly receipts: readonly TransactionReceipt[];
+  /** Hashes of every transaction that got a hash, confirmed or not. */
+  readonly txHashes: readonly Hex[];
+  /** Index (in `prepared.transactions`) of the transaction that failed; `null` when every one confirmed and a later step failed. */
+  readonly failedTransactionIndex: number | null;
+
+  constructor(params: {
+    prepared: PreparedBatchPayout;
+    txHashes: readonly Hex[];
+    receipts: readonly TransactionReceipt[];
+    mintedSlips: readonly MintedPayoutSlipRecord[];
+    failedTransactionIndex: number | null;
+    cause: unknown;
+  }) {
+    const total = params.prepared.transactions.length;
+    const where =
+      params.failedTransactionIndex === null
+        ? `all ${total} transaction(s) confirmed, then reading the minted slips failed`
+        : `transaction ${params.failedTransactionIndex + 1} of ${total} failed after ${params.txHashes.length} got a hash and ${params.receipts.length} confirmed`;
+    super(
+      `Batch payout incomplete: ${where} (${describeErrorWithoutKeys(params.cause)}). ` +
+        'Some slips may already exist on Base. The claim keys of every prepared slip are on this error (error.prepared); store them before you retry.',
+    );
+    this.name = 'BatchPayoutIncompleteError';
+    this.txHashes = params.txHashes;
+    this.failedTransactionIndex = params.failedTransactionIndex;
+    Object.defineProperty(this, 'prepared', { value: params.prepared, enumerable: false });
+    Object.defineProperty(this, 'mintedSlips', { value: params.mintedSlips, enumerable: false });
+    Object.defineProperty(this, 'receipts', { value: params.receipts, enumerable: false });
+    Object.defineProperty(this, 'cause', { value: params.cause, enumerable: false, configurable: true, writable: true });
   }
 }
 
@@ -2255,6 +2317,34 @@ export interface MintedPayoutSlipRecord {
   readonly recipientRef?: string;
 }
 
+// The longest slip id a link accepts (20 digits, see encodeSlipPayload in link.ts).
+const PLACEHOLDER_SLIP_ID = '99999999999999999999';
+
+// One place builds a payout slip's link, so the check before the first send and the parser after
+// the mint use exactly the same arguments.
+function encodePreparedSlipLink(
+  prepared: PreparedPayoutSlip,
+  slipId: string,
+  origin: string,
+  embedClaimCodeInFragment?: boolean,
+): ReturnType<typeof encodeSlipUrl> {
+  return encodeSlipUrl({
+    id: slipId,
+    amount: prepared.humanAmount,
+    asset: prepared.asset,
+    vault: prepared.vault,
+    mode: prepared.mode,
+    claimKey: prepared.claimPrivateKey,
+    codeSalt: prepared.codeSalt,
+    cancelLockedUntil: Number(prepared.cancelLockedUntil),
+    origin,
+    note: prepared.note,
+    ...(embedClaimCodeInFragment && prepared.claimCode
+      ? { embedClaimCodeInFragment: prepared.claimCode }
+      : {}),
+  });
+}
+
 /**
  * Decodes `SlipMinted` (and legacy `SlipCreated`) events from one or more Base transaction receipts,
  * cryptographically pairing each on-chain `slipId` with its pre-generated `claimPrivateKey` or
@@ -2354,21 +2444,12 @@ export function parseMintedSlipsFromReceipt(
       }
 
       const slipIdStr = decodedSlipId.toString();
-      const encoded = encodeSlipUrl({
-        id: slipIdStr,
-        amount: prepared.humanAmount,
-        asset: prepared.asset,
-        vault: prepared.vault,
-        mode: prepared.mode,
-        claimKey: prepared.claimPrivateKey,
-        codeSalt: prepared.codeSalt,
-        cancelLockedUntil: Number(prepared.cancelLockedUntil),
+      const encoded = encodePreparedSlipLink(
+        prepared,
+        slipIdStr,
         origin,
-        note: prepared.note,
-        ...(options?.embedClaimCodeInFragment && prepared.claimCode
-          ? { embedClaimCodeInFragment: prepared.claimCode }
-          : {}),
-      });
+        options?.embedClaimCodeInFragment,
+      );
 
       matched.push({
         index: prepared.index,
@@ -2481,6 +2562,12 @@ export interface ExecuteBatchPayoutOptions extends PrepareBatchPayoutOptions {
   shareOrigin?: string;
   embedClaimCodeInFragment?: boolean;
   onStatus?: (msg: string) => void;
+  /**
+   * Write-ahead hook: called once with every prepared slip (claim keys and codes included) after the
+   * checks that need no send and BEFORE the first transaction is sent. Store the keys durably here.
+   * If it throws, nothing is sent.
+   */
+  onBeforeBroadcast?: (prepared: PreparedBatchPayout) => void | Promise<void>;
 }
 
 export interface BatchPayoutExecutionResult {
@@ -2496,6 +2583,11 @@ export interface BatchPayoutExecutionResult {
  * 1. Offline-signs all `MintPermit` + EIP-3009 / EIP-2612 authorizations (`bindCreator = true`).
  * 2. Broadcasts via `Multicall3.aggregate3` (either direct `walletClient` or serverless Circle `TokenPaymasterV08` in `USDC`).
  * 3. Confirms receipts on Base, pairs every `SlipMinted` `slipId` with its `#` fragment link / `scrypt` code, and generates JSON + CSV!
+ *
+ * A problem that can be known before the first send (no way to send a transaction, a wallet account
+ * that is not the creator of native ETH slips, a share origin that cannot make a link) throws a plain
+ * `BatchValidationError` and nothing is sent. Every failure after the first send attempt throws a
+ * `BatchPayoutIncompleteError` that carries the prepared slips and their keys.
  */
 export async function executeBatchPayoutSlips(
   options: ExecuteBatchPayoutOptions,
@@ -2531,85 +2623,176 @@ export async function executeBatchPayoutSlips(
   const normSigner = await normalizeBatchSigner(options.signer);
   const rawPmKey = options.paymasterSignerKey ?? normSigner.rawKeyIfKnown;
 
-  const txHashes: Hex[] = [];
-  const receipts: TransactionReceipt[] = [];
-
-  for (let tIdx = 0; tIdx < prepared.transactions.length; tIdx++) {
-    const tx = prepared.transactions[tIdx]!;
-    onStatus?.(
-      `Submitting batch transaction ${tIdx + 1}/${prepared.transactions.length} (${tx.strategy})…`,
-    );
-
-    let txHash: Hex | null = null;
-
+  // Checks that need no send. Each one used to fail only after earlier transactions had minted,
+  // which threw the minted slips' keys away. Here nothing is on chain yet.
+  const takesPaymasterPath = (tx: PreparedBatchTransaction): boolean =>
+    tx.strategy === 'multicall3_erc20' &&
+    Boolean(rawPmKey) &&
+    Boolean(options.useCirclePaymaster || !walletClient);
+  const walletAccount = walletClient
+    ? walletClient.account ?? (rawPmKey ? privateKeyToAccount(rawPmKey) : undefined)
+    : undefined;
+  for (const tx of prepared.transactions) {
+    if (takesPaymasterPath(tx)) continue;
+    if (!walletClient) {
+      throw new BatchValidationError(
+        tx.strategy === 'multicall3_erc20'
+          ? 'walletClient (or paymasterSignerKey with >= $0.10 extra USDC) is required to broadcast batch transactions.'
+          : 'walletClient is required to send native ETH payout slips (the vault records the sender as the creator). Nothing was sent.',
+      );
+    }
+    if (!walletAccount) {
+      throw new BatchValidationError('walletClient must have an active account attached.');
+    }
+    // ETH slips record msg.sender as their creator, so the sending account must be the creator the
+    // slips were prepared for. ERC-20 slips bind the creator through the signed MintPermit instead.
     if (
-      tx.strategy === 'multicall3_erc20' &&
-      rawPmKey &&
-      (options.useCirclePaymaster || !walletClient)
+      tx.strategy !== 'multicall3_erc20' &&
+      walletAccount.address.toLowerCase() !== prepared.creator.toLowerCase()
     ) {
-      const check = await canSponsorWithCircleUsdcPaymaster({
-        userAddress: prepared.creator,
-        publicClient,
-        reservedUsdcUnits: tx.totalUsdcUnits,
-      });
-      if (check.ok) {
-        const pmRes = await executeViaCircleUsdcPaymaster({
-          signerKey: rawPmKey,
-          calls: [{ to: tx.to, value: tx.value, data: tx.data }],
-          publicClient,
-          reservedUsdcUnits: tx.totalUsdcUnits,
-          bundlerUrls: options.bundlerUrls,
-          bundlerFetch: options.bundlerFetch,
-          onStatus,
-        });
-        txHash = pmRes.txHash;
-      } else if (options.useCirclePaymaster && !walletClient) {
-        throw new BatchValidationError(
-          'Insufficient unreserved USDC (>= $0.10 above batch principal) for Circle TokenPaymasterV08.',
-        );
-      }
+      throw new BatchValidationError(
+        `walletClient account (${walletAccount.address}) is not the creator the slips were prepared for (${prepared.creator}); native ETH slips must be sent by their creator. Nothing was sent.`,
+      );
     }
-
-    if (!txHash) {
-      if (!walletClient) {
-        throw new BatchValidationError(
-          'walletClient (or paymasterSignerKey with >= $0.10 extra USDC) is required to broadcast batch transactions.',
-        );
-      }
-      const account =
-        walletClient.account ??
-        (rawPmKey ? privateKeyToAccount(rawPmKey) : undefined);
-      if (!account) {
-        throw new BatchValidationError('walletClient must have an active account attached.');
-      }
-      txHash = await walletClient.sendTransaction({
-        account,
-        chain: walletClient.chain ?? null,
-        to: tx.to,
-        value: tx.value,
-        data: tx.data,
-      });
+  }
+  const linkOrigin = options.shareOrigin ?? CANONICAL_SHARE_ORIGIN;
+  for (const slip of prepared.slips) {
+    try {
+      // A placeholder id: the real one is known only after the mint. It has the most digits a link
+      // allows, so a link that passes here cannot grow too long later. The link itself is dropped.
+      encodePreparedSlipLink(slip, PLACEHOLDER_SLIP_ID, linkOrigin, options.embedClaimCodeInFragment);
+    } catch (err) {
+      throw new BatchValidationError(
+        `Payout slip ${slip.index} cannot be turned into a slip link with this shareOrigin (${describeErrorWithoutKeys(err)}). Nothing was sent.`,
+      );
     }
-
-    txHashes.push(txHash);
-    onStatus?.(`Waiting for Base confirmation (${txHash.slice(0, 10)}…)`);
-    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
-    if (receipt.status !== 'success') {
-      throw new BatchValidationError(`Batch transaction ${txHash} reverted on Base.`);
-    }
-    receipts.push(receipt);
   }
 
-  const mintedSlips = parseMintedSlipsFromReceipt(receipts, prepared.slips, {
-    shareOrigin: options.shareOrigin,
-    embedClaimCodeInFragment: options.embedClaimCodeInFragment,
-  });
+  await options.onBeforeBroadcast?.(prepared);
 
-  return {
-    prepared,
-    txHashes,
-    mintedSlips,
-    csv: exportMintedSlipsCsv(mintedSlips),
-    json: exportMintedSlipsJson(mintedSlips),
-  };
+  const txHashes: Hex[] = [];
+  const receipts: TransactionReceipt[] = [];
+  // From the first send attempt on, a failure must hand the keys back: the outcome of a send that
+  // threw is unknown, and earlier transactions may have minted.
+  let sendAttempted = false;
+  let failedTransactionIndex: number | null = null;
+
+  try {
+    for (let tIdx = 0; tIdx < prepared.transactions.length; tIdx++) {
+      failedTransactionIndex = tIdx;
+      const tx = prepared.transactions[tIdx]!;
+      onStatus?.(
+        `Submitting batch transaction ${tIdx + 1}/${prepared.transactions.length} (${tx.strategy})…`,
+      );
+
+      let txHash: Hex | null = null;
+
+      if (takesPaymasterPath(tx) && rawPmKey) {
+        const check = await canSponsorWithCircleUsdcPaymaster({
+          userAddress: prepared.creator,
+          publicClient,
+          reservedUsdcUnits: tx.totalUsdcUnits,
+        });
+        if (check.ok) {
+          sendAttempted = true;
+          const pmRes = await executeViaCircleUsdcPaymaster({
+            signerKey: rawPmKey,
+            calls: [{ to: tx.to, value: tx.value, data: tx.data }],
+            publicClient,
+            reservedUsdcUnits: tx.totalUsdcUnits,
+            bundlerUrls: options.bundlerUrls,
+            bundlerFetch: options.bundlerFetch,
+            onStatus,
+          });
+          txHash = pmRes.txHash;
+        } else if (options.useCirclePaymaster && !walletClient) {
+          throw new BatchValidationError(
+            'Insufficient unreserved USDC (>= $0.10 above batch principal) for Circle TokenPaymasterV08.',
+          );
+        }
+      }
+
+      if (!txHash) {
+        if (!walletClient) {
+          throw new BatchValidationError(
+            'walletClient (or paymasterSignerKey with >= $0.10 extra USDC) is required to broadcast batch transactions.',
+          );
+        }
+        const account =
+          walletClient.account ??
+          (rawPmKey ? privateKeyToAccount(rawPmKey) : undefined);
+        if (!account) {
+          throw new BatchValidationError('walletClient must have an active account attached.');
+        }
+        sendAttempted = true;
+        txHash = await walletClient.sendTransaction({
+          account,
+          chain: walletClient.chain ?? null,
+          to: tx.to,
+          value: tx.value,
+          data: tx.data,
+        });
+      }
+
+      txHashes.push(txHash);
+      onStatus?.(`Waiting for Base confirmation (${txHash.slice(0, 10)}…)`);
+      const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+      if (receipt.status !== 'success') {
+        throw new BatchValidationError(`Batch transaction ${txHash} reverted on Base.`);
+      }
+      receipts.push(receipt);
+    }
+    failedTransactionIndex = null;
+
+    const mintedSlips = parseMintedSlipsFromReceipt(receipts, prepared.slips, {
+      shareOrigin: options.shareOrigin,
+      embedClaimCodeInFragment: options.embedClaimCodeInFragment,
+    });
+
+    return {
+      prepared,
+      txHashes,
+      mintedSlips,
+      csv: exportMintedSlipsCsv(mintedSlips),
+      json: exportMintedSlipsJson(mintedSlips),
+    };
+  } catch (err) {
+    if (!sendAttempted) throw err;
+    throw new BatchPayoutIncompleteError({
+      prepared,
+      txHashes: [...txHashes],
+      receipts: [...receipts],
+      mintedSlips: matchMintedSlipsPerReceipt(receipts, prepared.slips, options),
+      failedTransactionIndex,
+      cause: err,
+    });
+  }
+}
+
+// Best effort after a failure: match each confirmed receipt on its own, so one bad receipt does not
+// hide the slips of the others. Never throws; the keys are on `prepared` in any case.
+function matchMintedSlipsPerReceipt(
+  receipts: readonly TransactionReceipt[],
+  preparedSlips: readonly PreparedPayoutSlip[],
+  options: { shareOrigin?: string; embedClaimCodeInFragment?: boolean },
+): MintedPayoutSlipRecord[] {
+  const out: MintedPayoutSlipRecord[] = [];
+  const matchedIndexes = new Set<number>();
+  for (const receipt of receipts) {
+    try {
+      // Only slips not matched yet, so one slip is never reported twice.
+      const remaining = preparedSlips.filter((p) => !matchedIndexes.has(p.index));
+      for (const record of parseMintedSlipsFromReceipt(receipt, remaining, {
+        shareOrigin: options.shareOrigin,
+        embedClaimCodeInFragment: options.embedClaimCodeInFragment,
+      })) {
+        matchedIndexes.add(record.index);
+        out.push(record);
+      }
+    } catch {
+      // This receipt could not be matched; its slips are still in `prepared`.
+    }
+  }
+  out.sort((a, b) => a.index - b.index);
+  return out;
 }

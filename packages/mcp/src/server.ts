@@ -7,7 +7,11 @@ import {
   type ReceiptSettlementType,
 } from '@cryptoslip/sdk';
 import {
+  PAYOUT_IDEMPOTENCY_KEY_PATTERN,
   PocketSlipVault,
+  formatRedactedErrorMessage,
+  runWithPayoutRequestContext,
+  type PayoutRequestContext,
   type PocketSlipVaultConfig,
 } from './pocketSlip.js';
 
@@ -39,12 +43,11 @@ function formatJsonResult(payload: unknown): {
   };
 }
 
-function formatErrorResult(err: unknown): {
+export function formatErrorResult(err: unknown): {
   isError: true;
   content: Array<{ type: 'text'; text: string }>;
 } {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const safeMessage = redactSecretsFromToolOutput(rawMessage);
+  const { message: safeMessage, txHash, txHashes, userOpHash } = formatRedactedErrorMessage(err);
   const errorCode =
     typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
       ? err.code
@@ -61,6 +64,9 @@ function formatErrorResult(err: unknown): {
             ok: false,
             errorCode,
             error: safeMessage,
+            ...(txHash ? { txHash } : {}),
+            ...(txHashes && txHashes.length > 1 ? { txHashes } : {}),
+            ...(userOpHash ? { userOpHash } : {}),
           },
           null,
           2,
@@ -71,6 +77,48 @@ function formatErrorResult(err: unknown): {
 }
 
 const assetEnum = z.enum(['USDC', 'cbBTC', 'BTC', 'ETH', 'NARA']);
+
+const idempotencyKeySchema = z
+  .string()
+  .regex(PAYOUT_IDEMPOTENCY_KEY_PATTERN)
+  .optional()
+  .describe(
+    'Optional key of this payout (1 to 64 letters, digits, ".", "_", ":" or "-"). Calling again with the same key returns the first payout\'s links and pays nothing. Use one per intended payout, and reuse it when you retry after a timeout or an error.',
+  );
+
+/** What a payout handler needs from the MCP request: its abort signal and, when asked for, progress notifications. */
+interface PayoutRequestExtra {
+  signal: AbortSignal;
+  _meta?: { progressToken?: string | number };
+  sendNotification: (notification: {
+    method: 'notifications/progress';
+    params: { progressToken: string | number; progress: number; message?: string };
+  }) => Promise<void>;
+}
+
+// The payout reads the request's abort signal after the mint: an answer to a cancelled request is thrown away by
+// the MCP SDK, so its slips stay held in the journal and a retry gets the same links.
+function payoutRequestContext(extra: PayoutRequestExtra): PayoutRequestContext {
+  const progressToken = extra._meta?.progressToken;
+  let progress = 0;
+  return {
+    signal: extra.signal,
+    ...(progressToken === undefined
+      ? {}
+      : {
+          // A client that resets its timeout on progress does not give up on a slow batch.
+          onProgress: (message: string) => {
+            progress += 1;
+            void extra
+              .sendNotification({
+                method: 'notifications/progress',
+                params: { progressToken, progress, message },
+              })
+              .catch(() => undefined);
+          },
+        }),
+  };
+}
 
 /**
  * Creates a configured `McpServer` exposing all 7 `PocketSlip` non-custodial Base Mainnet (`8453`) tools.
@@ -85,13 +133,13 @@ export function createCryptoSlipMcpServer(
 
   const server = new McpServer({
     name: '@cryptoslip/mcp',
-    version: '1.0.3',
+    version: '1.0.4',
   });
 
   // 1. cryptoslip_status
   server.tool(
     'cryptoslip_status',
-    'Returns the active PocketSlip balance, Base Mainnet v33 vault address, boot rotation status, and BoundedAgentPolicy limits with zero raw keys.',
+    'Returns the active PocketSlip balance, Base Mainnet v33 vault address, boot rotation status, BoundedAgentPolicy limits, and heldPayouts (payout slips whose links are not known to have reached you: how many, how old, the total per asset) with zero raw keys.',
     {},
     async () => {
       try {
@@ -106,7 +154,7 @@ export function createCryptoSlipMcpServer(
   // 2. cryptoslip_pay_human
   server.tool(
     'cryptoslip_pay_human',
-    'Creates or splits a 1-tap #startapp=slip_... payout link (or 12-character scrypt claim code) for paying a human contributor over Telegram, X DM, or SMS.',
+    'Creates or splits a 1-tap #startapp=slip_... payout link (or 12-character scrypt claim code) for paying a human contributor over Telegram, X DM, or SMS. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s link and nothing is paid twice.',
     {
       amount: z
         .string()
@@ -120,11 +168,14 @@ export function createCryptoSlipMcpServer(
       mode: z.enum(['open', 'code']).optional(),
       grossUpForExitFee: z.boolean().optional(),
       note: z.string().max(120).optional(),
-      recipientLabel: z.string().max(64).optional(),
+      recipientLabel: z.string().max(128).optional(),
+      idempotencyKey: idempotencyKeySchema,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const res = await pocketVault.payHuman(args);
+        const res = await runWithPayoutRequestContext(payoutRequestContext(extra as PayoutRequestExtra), () =>
+          pocketVault.payHuman(args),
+        );
         return formatJsonResult(res);
       } catch (err) {
         return formatErrorResult(err);
@@ -135,7 +186,7 @@ export function createCryptoSlipMcpServer(
   // 3. cryptoslip_batch_payout
   server.tool(
     'cryptoslip_batch_payout',
-    'Executes a 1-tx Multicall3 batch payout (1..500 slips) on Base Mainnet with Builder Code bc_ea68lz8s and returns JSON or CSV # links.',
+    'Executes a 1-tx Multicall3 batch payout (1..500 slips) on Base Mainnet with Builder Code bc_ea68lz8s and returns JSON or CSV # links. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s links and nothing is paid twice.',
     {
       items: z
         .array(
@@ -147,16 +198,19 @@ export function createCryptoSlipMcpServer(
             grossUpForExitFee: z.boolean().optional(),
             mode: z.enum(['open', 'code']).optional(),
             note: z.string().max(120).optional(),
-            recipientRef: z.string().max(64).optional(),
+            recipientRef: z.string().max(128).optional(),
           }),
         )
         .min(1)
         .max(500),
       format: z.enum(['json', 'csv', 'both']).optional(),
+      idempotencyKey: idempotencyKeySchema,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const res = await pocketVault.batchPayout(args);
+        const res = await runWithPayoutRequestContext(payoutRequestContext(extra as PayoutRequestExtra), () =>
+          pocketVault.batchPayout(args),
+        );
         return formatJsonResult(res);
       } catch (err) {
         return formatErrorResult(err);
@@ -294,7 +348,7 @@ export function createCryptoSlipMcpServer(
   // 6. cryptoslip_reclaim_unclaimed
   server.tool(
     'cryptoslip_reclaim_unclaimed',
-    'Scans or executes a 0%-fee refundSlipDirect on Base Mainnet to recover unclaimed revocable (cancelLockedUntil == 0) DM slips.',
+    'Scans or executes a 0%-fee refundSlipDirect on Base Mainnet to recover unclaimed revocable (cancelLockedUntil == 0) DM slips, including held payout slips whose ids were never tracked.',
     {
       slipId: z.string().optional().describe('Specific slipId to reclaim; omit to scan recent slips'),
       scanOnly: z.boolean().optional().describe('When true, lists reclaimable slips without submitting a transaction'),
@@ -344,15 +398,23 @@ export async function startCryptoSlipStdioServer(
 }> {
   const { server, pocketVault } = createCryptoSlipMcpServer(options);
 
+  // Tell the operator where the pocket's keys are kept (the path was made absolute once, at start). Never a key.
+  const stateLine = pocketVault.stateFilePath
+    ? `State file: ${pocketVault.stateFilePath}`
+    : 'State file: none (no disk). Keys survive a restart only through CRYPTOSLIP_OPERATOR_KEY; without it, steps that cannot be undone are refused (KEY_PERSISTENCE_REQUIRED).';
+  process.stderr.write(`[@cryptoslip/mcp] ${redactSecretsFromToolOutput(stateLine)}\n`);
+
   if (options.vaultConfig?.slipUrl || process.env.CRYPTOSLIP_URL) {
     // Eager V-01 boot rotation; errors log safely to stderr without exposing raw secrets
     try {
       await pocketVault.bootAndRotate();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(
-        `[@cryptoslip/mcp] Boot rotation warning: ${redactSecretsFromToolOutput(msg)}\n`,
-      );
+      // A state file that exists but cannot be read may hold the only copy of a key: stop, so nothing replaces it.
+      if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'STATE_FILE_UNREADABLE') {
+        throw err;
+      }
+      const { message: safeMsg } = formatRedactedErrorMessage(err);
+      process.stderr.write(`[@cryptoslip/mcp] Boot rotation warning: ${safeMsg}\n`);
     }
   }
 

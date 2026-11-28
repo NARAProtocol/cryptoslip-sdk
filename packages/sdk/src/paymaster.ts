@@ -17,8 +17,8 @@ import {
 } from 'viem';
 import { privateKeyToAccount, sign, signAuthorization } from 'viem/accounts';
 import { ENTRY_POINT_V08_ABI, SIMPLE_7702_ACCOUNT_ABI } from './abi.js';
+import { containsClaimKey, containsClaimSecretText } from './link.js';
 import {
-  AKASH_RELAY_GATEWAY,
   appendBuilderCodeSuffix,
   BASE_CHAIN_ID_BIG,
   CANONICAL_SIMPLE_7702_DELEGATION_CODE,
@@ -38,7 +38,6 @@ import {
 } from './constants.js';
 
 export {
-  AKASH_RELAY_GATEWAY,
   CANONICAL_SIMPLE_7702_DELEGATION_CODE,
   CIRCLE_USDC_PAYMASTER_V08,
   ENTRY_POINT_V08,
@@ -112,12 +111,17 @@ export class PaymasterPendingError extends Error {
 /**
  * Thrown when all configured Edge Relay gateways are unreachable, rate-limited (429), or down (5xx).
  * Safe to fail over to Tier-2 Circle `TokenPaymasterV08` or Tier-3 direct Base transaction.
+ *
+ * `definitePreBroadcast` is `true` only when nothing can have been sent: no gateway got the request, or
+ * every gateway that got it answered JSON with `preBroadcast: true`. Any other answer (a proxy page, a
+ * timeout, a status code alone) leaves the outcome unknown, so the flag is `false`.
  */
 export class RelayUnavailableError extends Error {
   readonly definitePreBroadcast: boolean;
   readonly statusCode?: number;
 
-  constructor(message: string, definitePreBroadcast = true, statusCode?: number) {
+  // The default is `false`: an error made without proof must not claim that nothing was sent.
+  constructor(message: string, definitePreBroadcast = false, statusCode?: number) {
     super(message);
     this.name = 'RelayUnavailableError';
     this.definitePreBroadcast = definitePreBroadcast;
@@ -133,11 +137,17 @@ export class RelayUnavailableError extends Error {
  */
 export class RelayRejectedError extends Error {
   readonly statusCode: number;
+  /**
+   * `true` only when the refusing gateway answered JSON with `preBroadcast: true` and no gateway asked
+   * before it may have sent the request. Otherwise the relay may still hold or send the permit.
+   */
+  readonly definitePreBroadcast: boolean;
 
-  constructor(statusCode: number, message: string) {
+  constructor(statusCode: number, message: string, definitePreBroadcast = false) {
     super(message);
     this.name = 'RelayRejectedError';
     this.statusCode = statusCode;
+    this.definitePreBroadcast = definitePreBroadcast;
   }
 }
 
@@ -156,7 +166,6 @@ export const MIN_SELF_GAS_BALANCE_WEI = 25_000_000_000_000n;
 
 export const PRODUCTION_EDGE_GATEWAYS: readonly string[] = Object.freeze([
   WORKER_RELAY_GATEWAY,
-  AKASH_RELAY_GATEWAY,
 ]);
 
 const PACKED_USEROP_TYPEHASH = keccak256(
@@ -919,9 +928,47 @@ const isPrivateOrLoopbackHost = (hostname: string): boolean => {
   return false;
 };
 
+// Both checks use the one list of claim-secret text forms in link.ts.
+// - Full serialized relay body must never contain any 'claim', 'fragment', or 'startapp-salt' secret form.
+// - Leaf string values must also never contain a bare 64-hex secret ('bare-hex') EXCEPT under the three
+//   exact protocol bytes32 field names required by `/api/relay/mint` and `/api/relay/usdc-transfer`
+//   (`nonce`, `r`, `s` — see shared/relayCore.mjs:3009-3010 & :3149-3152).
+const RELAY_ALLOWED_BYTES32_FIELDS = new Set(['nonce', 'r', 's']);
+
 const containsLeakedSlipKeyMarker = (raw: string): boolean =>
-  /(?:^|[^0-9a-zA-Z])(?:k(?:0x)?[0-9a-f]{64}|s[0-9a-f]{48})(?:[^0-9a-f]|$)/i.test(raw) ||
-  /(?:^|[#&?])seal=[A-Za-z0-9_-]{40,120}(?:[&#]|$)/i.test(raw);
+  containsClaimSecretText(raw, { scopes: ['claim', 'fragment', 'startapp-salt'] });
+
+const bodyContainsBareHexSecret = (value: unknown, fieldName?: string, seen = new WeakSet<object>()): boolean => {
+  if (typeof value === 'string') {
+    if (fieldName && RELAY_ALLOWED_BYTES32_FIELDS.has(fieldName)) return false;
+    return containsClaimSecretText(value, { scopes: ['bare-hex'] });
+  }
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => bodyContainsBareHexSecret(item, undefined, seen));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (containsClaimSecretText(k, { scopes: ['bare-hex'] })) return true;
+    if (bodyContainsBareHexSecret(v, k, seen)) return true;
+  }
+  return false;
+};
+
+const initDataCarriesClaimKey = (raw: string): boolean => containsClaimKey(raw);
+
+/**
+ * Thrown locally before any network request when a relay request body or `telegramInitData` header
+ * carries an unredacted slip secret. Rethrown directly by `executeGaslessTransport` so a client-side
+ * secret-leak refusal never silently falls through to a paid transport tier.
+ */
+export class RelayBodySecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RelayBodySecurityError';
+  }
+}
 
 export const sanitizeRelayGatewayUrl = (raw: string, allowLocalhost = false): string => {
   const parsed = new URL(raw.trim());
@@ -955,8 +1002,8 @@ export interface RelayPostResult {
 }
 
 /**
- * Multi-origin Edge Relay client (`https://cryptoslip-edge.naraprotocol.workers.dev` -> `https://relay1.cryptoslip.tech`)
- * supporting `X-CryptoSLIP-Partner-Key`, verified `X-Telegram-Init-Data`, SSRF validation, and claim-key leak guards.
+ * Edge Relay client (`https://cryptoslip-edge.naraprotocol.workers.dev`)
+ * supporting `X-CryptoSLIP-Partner-Key` (pinned strictly to primary origin), verified `X-Telegram-Init-Data`, SSRF validation, and claim-key leak guards.
  */
 export class RelayGatewayClient {
   readonly gatewayUrls: readonly string[];
@@ -989,8 +1036,8 @@ export class RelayGatewayClient {
       this.partnerKey = config.partnerKey.trim();
     }
     if (config.telegramInitData && config.telegramInitData.trim()) {
-      if (containsLeakedSlipKeyMarker(config.telegramInitData)) {
-        throw new Error('Refusing Telegram initData containing an unredacted slip secret.');
+      if (initDataCarriesClaimKey(config.telegramInitData)) {
+        throw new RelayBodySecurityError('Refusing Telegram initData containing an unredacted slip secret.');
       }
       this.telegramInitData = config.telegramInitData.trim();
     }
@@ -1016,32 +1063,55 @@ export class RelayGatewayClient {
   ): Promise<RelayPostResult> {
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
     const serialized = JSON.stringify(body);
-    if (containsLeakedSlipKeyMarker(serialized)) {
-      throw new Error('Security violation: relay request body must never contain a slip claim key.');
+    if (containsLeakedSlipKeyMarker(serialized) || bodyContainsBareHexSecret(JSON.parse(serialized))) {
+      throw new RelayBodySecurityError('Security violation: relay request body must never contain a slip claim key.');
     }
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
     const effectivePartnerKey = options?.partnerKey?.trim() || this.partnerKey;
-    if (effectivePartnerKey) {
-      headers['X-CryptoSLIP-Partner-Key'] = effectivePartnerKey;
-    }
     const effectiveTgData = options?.telegramInitData?.trim() || this.telegramInitData;
-    if (effectiveTgData) {
-      if (containsLeakedSlipKeyMarker(effectiveTgData)) {
-        throw new Error('Refusing Telegram initData containing an unredacted slip secret.');
-      }
-      headers['X-Telegram-Init-Data'] = effectiveTgData;
+    if (effectiveTgData && initDataCarriesClaimKey(effectiveTgData)) {
+      throw new RelayBodySecurityError('Refusing Telegram initData containing an unredacted slip secret.');
+    }
+
+    let primaryOrigin: string | null = null;
+    try {
+      primaryOrigin = new URL(this.gatewayUrls[0]!).origin.toLowerCase();
+    } catch {
+      primaryOrigin = null;
     }
 
     const candidates = this.orderedGateways();
     let lastUnavailable: RelayUnavailableError | null = null;
+    // Whether a gateway asked so far may have sent the request. Only the relay's own JSON field
+    // `preBroadcast: true` proves that it did not; a status code or a proxy page proves nothing. The
+    // flag only changes what the errors report, never which gateway or tier is tried next.
+    let mayHaveSent = false;
+    const notSentProof = (data: unknown): boolean =>
+      !mayHaveSent &&
+      typeof data === 'object' &&
+      data !== null &&
+      (data as { preBroadcast?: unknown }).preBroadcast === true;
 
     for (const gatewayUrl of candidates) {
       const ctrl = new AbortController();
       const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      // Task 93 §4.1: Pin X-CryptoSLIP-Partner-Key and X-Telegram-Init-Data strictly to the primary origin.
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      let isPrimary = false;
+      try {
+        isPrimary = primaryOrigin !== null && new URL(gatewayUrl).origin.toLowerCase() === primaryOrigin;
+      } catch {
+        isPrimary = false;
+      }
+      if (isPrimary && effectivePartnerKey) {
+        headers['X-CryptoSLIP-Partner-Key'] = effectivePartnerKey;
+      }
+      if (isPrimary && effectiveTgData) {
+        headers['X-Telegram-Init-Data'] = effectiveTgData;
+      }
       try {
         const resp = await this.fetchFn(`${gatewayUrl}${cleanPath}`, {
           method: 'POST',
@@ -1051,13 +1121,27 @@ export class RelayGatewayClient {
           signal: ctrl.signal,
         });
         const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+        // Task 93 §4.1 + 3R MAJOR-7: HTTP 451 (Unavailable for Legal Reasons / Sanctions) is ALWAYS FINAL —
+        // zero failover even when an edge gateway returns a non-JSON 451 page!
+        if (resp.status === 451) {
+          const data451 = contentType.includes('application/json')
+            ? ((await resp.json().catch(() => ({}))) as { error?: string; preBroadcast?: unknown })
+            : {};
+          throw new RelayRejectedError(
+            451,
+            data451?.error || 'Unavailable for legal reasons',
+            contentType.includes('application/json') && notSentProof(data451),
+          );
+        }
         if (!contentType.includes('application/json')) {
           this.recentGatewayFailures.set(gatewayUrl, Date.now());
+          // A proxy or host page can come after the relay broadcast: the outcome is unknown.
           lastUnavailable = new RelayUnavailableError(
             `Gateway ${gatewayUrl} returned non-JSON response`,
-            true,
+            false,
             resp.status,
           );
+          mayHaveSent = true;
           continue;
         }
         const data = (await resp.json().catch(() => ({}))) as {
@@ -1072,15 +1156,15 @@ export class RelayGatewayClient {
           resp.status === 405 ||
           resp.status === 408 ||
           resp.status === 429 ||
-          resp.status === 451 ||
           (resp.status === 503 && !/pending/i.test(String(data?.error ?? '')))
         ) {
           this.recentGatewayFailures.set(gatewayUrl, Date.now());
           lastUnavailable = new RelayUnavailableError(
             data?.error || `Relay gateway unavailable (HTTP ${resp.status})`,
-            true,
+            notSentProof(data),
             resp.status,
           );
+          if (!lastUnavailable.definitePreBroadcast) mayHaveSent = true;
           continue;
         }
 
@@ -1088,9 +1172,10 @@ export class RelayGatewayClient {
           this.recentGatewayFailures.set(gatewayUrl, Date.now());
           lastUnavailable = new RelayUnavailableError(
             data?.error || `Relay gateway error (HTTP ${resp.status})`,
-            false,
+            notSentProof(data),
             resp.status,
           );
+          if (!lastUnavailable.definitePreBroadcast) mayHaveSent = true;
           continue;
         }
 
@@ -1098,6 +1183,7 @@ export class RelayGatewayClient {
           throw new RelayRejectedError(
             resp.status,
             data?.error || `Relay rejected request with HTTP ${resp.status}`,
+            notSentProof(data),
           );
         }
 
@@ -1113,12 +1199,14 @@ export class RelayGatewayClient {
         }
         this.recentGatewayFailures.set(gatewayUrl, Date.now());
         lastUnavailable =
-          err instanceof RelayUnavailableError
+          err instanceof RelayUnavailableError && !(err.definitePreBroadcast && mayHaveSent)
             ? err
             : new RelayUnavailableError(
                 err instanceof Error ? err.message : 'Relay network request failed',
                 false,
               );
+        // A timeout, an abort or a dropped connection can come after the relay got the request.
+        if (!lastUnavailable.definitePreBroadcast) mayHaveSent = true;
       } finally {
         clearTimeout(timer);
       }
@@ -1126,7 +1214,8 @@ export class RelayGatewayClient {
 
     throw (
       lastUnavailable ??
-      new RelayUnavailableError('All configured CryptoSLIP Edge Relay gateways are unreachable.')
+      // No gateway was asked, so nothing left this machine.
+      new RelayUnavailableError('All configured CryptoSLIP Edge Relay gateways are unreachable.', true)
     );
   }
 }
@@ -1245,6 +1334,18 @@ export interface ExecuteGaslessTransportParams extends V04TransportPolicyInput {
   directBroadcast?: (attributedCall: UserOpCall) => Promise<Hex>;
   disableBuilderAttribution?: boolean;
   onStatus?: (msg: string) => void;
+  /**
+   * Called right before a tier hands the calls (and so any signed permit in them) to the network:
+   * the relay POST, the paymaster UserOperation, `directBroadcast`, or `walletClient.sendTransaction`.
+   * After that point the outcome of a failure is unknown. Must not throw.
+   */
+  onSendAttempt?: (tier: GaslessTransportTier) => void;
+  /**
+   * Called after a failed attempt when the answer proves that this attempt sent nothing (today only a
+   * relay error with `definitePreBroadcast: true`). Each call cancels one earlier `onSendAttempt`.
+   * Must not throw.
+   */
+  onSendNotSent?: (tier: GaslessTransportTier) => void;
 }
 
 export interface ExecuteGaslessTransportResult {
@@ -1257,7 +1358,7 @@ export interface ExecuteGaslessTransportResult {
 
 /**
  * Executes an on-chain Slip call across the 3-Tier Gasless Transport cascade while strictly enforcing `V-04`:
- * - Tier 1: Edge Relay (`cryptoslip-edge` -> `relay1.cryptoslip.tech`) when allowed by `resolveV04TransportPlan`
+ * - Tier 1: Edge Relay (`cryptoslip-edge`) when allowed by `resolveV04TransportPlan`
  * - Tier 2: Serverless Circle `TokenPaymasterV08` (`USDC` gas via ERC-4337 v0.8 + `Simple7702Account`)
  * - Tier 3: Direct Base EOA transaction (with `bc_ea68lz8s` ERC-8021 attribution suffix)
  */
@@ -1278,6 +1379,7 @@ export const executeGaslessTransport = async (
         });
       try {
         params.onStatus?.('Submitting via CryptoSLIP Edge Relay…');
+        params.onSendAttempt?.('relay');
         const res = await client.postRelay(params.relayPath, params.relayBody, {
           partnerKey: params.partnerKey,
           telegramInitData: params.telegramInitData,
@@ -1288,6 +1390,16 @@ export const executeGaslessTransport = async (
           gatewayUrl: res.gatewayUrl,
         };
       } catch (err) {
+        if (err instanceof RelayBodySecurityError) {
+          params.onSendNotSent?.('relay');
+          throw err;
+        }
+        if (
+          (err instanceof RelayRejectedError || err instanceof RelayUnavailableError) &&
+          err.definitePreBroadcast
+        ) {
+          params.onSendNotSent?.('relay');
+        }
         if (err instanceof RelayRejectedError) {
           throw err;
         }
@@ -1313,6 +1425,7 @@ export const executeGaslessTransport = async (
         continue;
       }
       try {
+        params.onSendAttempt?.('circle_paymaster');
         const pmRes = await executeViaCircleUsdcPaymaster({
           signerKey: pkNorm,
           calls: params.calls,
@@ -1348,6 +1461,7 @@ export const executeGaslessTransport = async (
           [single],
           Boolean(params.disableBuilderAttribution),
         );
+        params.onSendAttempt?.('direct_eoa');
         const txHash = await params.directBroadcast({
           to: single.to,
           value: single.value,
@@ -1388,6 +1502,7 @@ export const executeGaslessTransport = async (
         Boolean(params.disableBuilderAttribution),
       );
       params.onStatus?.('Submitting directly on Base…');
+      params.onSendAttempt?.('direct_eoa');
       const txHash = await wc.sendTransaction({
         account,
         chain: wc.chain ?? null,

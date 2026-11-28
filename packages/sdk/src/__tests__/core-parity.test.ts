@@ -149,8 +149,36 @@ const TEST_KEY_2: Hex = keccak256(stringToHex('sdk-test-key-2'));
 const TEST_KEY_3: Hex = keccak256(stringToHex('sdk-test-key-3'));
 const TEST_SEAL_SCALAR: Hex = keccak256(stringToHex('sdk-test-seal-scalar-v1'));
 
+// Checks against live Base are opt-in: they need the network, so they are not part of `npm test`.
+// Run them with `npm run test:live` (vitest.live.config.ts sets SDK_LIVE_TESTS and selects the "[live]" titles).
+const liveIt = process.env.SDK_LIVE_TESTS === '1' ? it : it.skip;
+
 describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
-  it('computes exact v33 Vault DOMAIN_SEPARATOR and matches live Base Mainnet (8453) contracts via eth_call', async () => {
+  it('computes the exact v33 Vault DOMAIN_SEPARATOR and keeps the offline constants in step (minimums, TradeRouter domain, token domains, Multicall3 ABI)', async () => {
+    expect(computeVaultDomainSeparator('v33')).toBe(V33_VAULT_DOMAIN_SEPARATOR);
+
+    // The v33 micro-minimums as the SDK reports them. (The live suite compares V33_MICRO_MINIMUMS with the chain.)
+    expect(minSlipAmount('USDC', 'v33')).toBe(100_000n);
+    expect(minSlipAmount('cbBTC', 'v33')).toBe(100n);
+    expect(minSlipAmount('ETH', 'v33')).toBe(1_000_000_000_000n);
+    expect(minSlipAmount('NARA', 'v33')).toBe(1_000_000_000_000n);
+
+    // The TradeRouter domain separator is the EIP-712 separator of its own domain.
+    expect(computeTradeRouterDomainSeparator('v33')).toBe(
+      computeEip712DomainSeparator(getTradeRouterDomain('v33')),
+    );
+
+    // The token domains are the ones the app uses (client/src/lib/eip3009Helper).
+    const clientEip3009Helper = await loadWorkspaceModule('../../../../client/src/lib/eip3009Helper.js');
+    if (clientEip3009Helper) {
+      expect(USDC_BASE_DOMAIN).toEqual(clientEip3009Helper.USDC_BASE_DOMAIN);
+      expect(CBBTC_BASE_DOMAIN).toEqual(clientEip3009Helper.CBBTC_BASE_DOMAIN);
+      expect(NARA_BASE_DOMAIN).toEqual(clientEip3009Helper.NARA_BASE_DOMAIN);
+    }
+    expect(MULTICALL3_ABI.length).toBeGreaterThanOrEqual(4);
+  });
+
+  liveIt('[live] computes exact v33 Vault DOMAIN_SEPARATOR and matches live Base Mainnet (8453) contracts via eth_call', async () => {
     const computedV33 = computeVaultDomainSeparator('v33');
     expect(computedV33).toBe(V33_VAULT_DOMAIN_SEPARATOR);
 
@@ -326,10 +354,6 @@ describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
     expect(minUsdc).toBe(V33_MICRO_MINIMUMS.USDC);
     expect(minCbBtc).toBe(V33_MICRO_MINIMUMS.cbBTC);
     expect(minNara).toBe(V33_MICRO_MINIMUMS.NARA);
-    expect(minSlipAmount('USDC', 'v33')).toBe(100_000n);
-    expect(minSlipAmount('cbBTC', 'v33')).toBe(100n);
-    expect(minSlipAmount('ETH', 'v33')).toBe(1_000_000_000_000n);
-    expect(minSlipAmount('NARA', 'v33')).toBe(1_000_000_000_000n);
 
     // Verify TradeRouter EIP-5267 domain & typehashes
     const routerDomain = getTradeRouterDomain('v33');
@@ -338,9 +362,6 @@ describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
     expect(routerDomainTuple[3]).toBe(BigInt(BASE_CHAIN_ID));
     expect(routerDomainTuple[4].toLowerCase()).toBe(
       CANONICAL_TRADE_ROUTER_V33_ADDRESS.toLowerCase(),
-    );
-    expect(computeTradeRouterDomainSeparator('v33')).toBe(
-      computeEip712DomainSeparator(routerDomain),
     );
     expect(onChainSwapTh).toBe(
       keccak256(
@@ -369,7 +390,6 @@ describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
     );
 
     // Verify live Base USDC, cbBTC & NARA DOMAIN_SEPARATOR() match our EIP-3009 / EIP-2612 domain configs!
-    const clientEip3009Helper = await loadWorkspaceModule('../../../../client/src/lib/eip3009Helper.js');
     expect(usdcSep.toLowerCase()).toBe(
       computeEip712DomainSeparator(USDC_BASE_DOMAIN).toLowerCase(),
     );
@@ -379,12 +399,6 @@ describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
     expect(naraSep.toLowerCase()).toBe(
       computeEip712DomainSeparator(NARA_BASE_DOMAIN).toLowerCase(),
     );
-    if (clientEip3009Helper) {
-      expect(USDC_BASE_DOMAIN).toEqual(clientEip3009Helper.USDC_BASE_DOMAIN);
-      expect(CBBTC_BASE_DOMAIN).toEqual(clientEip3009Helper.CBBTC_BASE_DOMAIN);
-      expect(NARA_BASE_DOMAIN).toEqual(clientEip3009Helper.NARA_BASE_DOMAIN);
-    }
-    expect(MULTICALL3_ABI.length).toBeGreaterThanOrEqual(4);
   });
 
   it('maintains 100% byte-for-byte link codec parity with client/src/lib/slipLink.ts across open, sovereign, voice, and note URLs', async () => {
@@ -1138,5 +1152,40 @@ describe('@cryptoslip/sdk core parity & live Base Mainnet verification', () => {
         amount: 99_999n,
       }),
     ).toBe(false);
+  });
+
+  it('[Task 89] decodes compact <=256B #slip_...&k=<43b64> and &s=<32b64>&l=<seal> URLs and blocks query leaks', async () => {
+    const clientSlipLink = await loadWorkspaceModule('../../../../client/src/lib/slipLink.js');
+    const openPayload = encodeSlipPayload({
+      id: '114',
+      amount: 0.001702,
+      asset: 'NARA',
+      vault: 'v33',
+      mode: 'open',
+      claimKey: TEST_KEY_1,
+      cancelLockedUntil: 9_999_999_999,
+    });
+    if (clientSlipLink?.encodeCompactSlipHash) {
+      const compactHash = clientSlipLink.encodeCompactSlipHash(openPayload);
+      const compactUrl = `https://slip.naraprotocol.io/?v=0.001702&c=NARA&u=5.00&n=First+to+open+keeps+it&i=114#${compactHash}`;
+      const parsed = parseSlipUrl(compactUrl);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.id).toBe('114');
+      expect(parsed?.asset).toBe('NARA');
+      expect(parsed?.vault).toBe('v33');
+      expect(parsed?.claimKey?.toLowerCase()).toBe(TEST_KEY_1.toLowerCase());
+      expect(parsed?.cancelLockedUntil).toBe(9_999_999_999);
+      expect(parsed?.note).toBe('First to open keeps it');
+
+      // Truncated compact hash fails closed
+      expect(parseSlipUrl(`${compactUrl.slice(0, -2)}`)).toBeNull();
+
+      // Compact k= in query string throws SlipLinkSecurityError
+      const kB64 = new URLSearchParams(compactHash.slice(compactHash.indexOf('&') + 1)).get('k');
+      expect(() => parseSlipUrl(`https://slip.naraprotocol.io/?k=${kB64}#startapp=ref_${userWallet()}`)).toThrow();
+    }
+    function userWallet() {
+      return '0x00000000000000000000000000000000000000aa';
+    }
   });
 });

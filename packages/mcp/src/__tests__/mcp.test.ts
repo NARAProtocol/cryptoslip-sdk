@@ -454,6 +454,8 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
 
     const pocket = new PocketSlipVault({
       stateFilePath: null,
+      // No disk, so the keys must be derivable from an operator key, or every payout is refused (F-CLIENT-201).
+      operatorPrivateKey: deriveKey('mcp-human-operator'),
       policy: {
         maxPerCallUsdMicro: 5_000_000n,
         maxDailyUsdMicro: 20_000_000n,
@@ -537,24 +539,42 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
       expect(content).not.toMatch(forbiddenRe);
     }
 
-    // Spawn compiled CLI over stdio if dist/cli.js exists (built before/during CI gate)
+    // Start the compiled command-line server over stdio, as a user does. `npm test` builds it first ("pretest").
+    // A missing build is an error, not a reason to skip: a skipped smoke test looks the same as a passing one.
     const cliDistPath = path.join(mcpRoot, 'dist', 'cli.js');
-    if (fs.existsSync(cliDistPath)) {
+    expect(
+      fs.existsSync(cliDistPath),
+      'packages/mcp/dist/cli.js is missing: run the suite with `npm test`, which builds first, or run `npm run build`',
+    ).toBe(true);
+    const smokeStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-cli-smoke-'));
+    tempDirs.push(smokeStateDir);
+    {
       const stdoutLines = await new Promise<string[]>((resolve, reject) => {
         const child = spawn(process.execPath, [cliDistPath], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...process.env, CRYPTOSLIP_URL: '' },
+          // The child gets no live setting: vitest.setup.ts removed every CRYPTOSLIP_* variable from process.env,
+          // and its state file is in a folder of its own, never in the operator's home folder.
+          env: {
+            ...process.env,
+            CRYPTOSLIP_URL: '',
+            CRYPTOSLIP_STATE_PATH: path.join(smokeStateDir, 'pocket-state.json'),
+          },
         });
         const lines: string[] = [];
         let buf = '';
         child.stdout.setEncoding('utf8');
+        let stderrBuf = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => {
+          stderrBuf += chunk;
+        });
         let settled = false;
         const timer = setTimeout(() => {
           if (settled) return;
           settled = true;
           child.kill();
-          resolve(lines);
-        }, 20_000);
+          reject(new Error(`stdio MCP server did not answer within 120s (got ${lines.length} lines; stderr: ${stderrBuf})`));
+        }, 120_000);
         child.stdout.on('data', (chunk: string) => {
           buf += chunk;
           const parts = buf.split('\n');
@@ -567,6 +587,13 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
             clearTimeout(timer);
             child.kill();
             resolve(lines);
+          }
+        });
+        child.on('exit', (code, signal) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`stdio MCP server exited early (code=${code}, signal=${signal}, lines=${lines.length}, stderr=${stderrBuf})`));
           }
         });
         child.on('error', (err) => {
@@ -613,7 +640,7 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
         ...CRYPTOSLIP_MCP_TOOL_NAMES,
       ]);
     }
-  }, 30_000);
+  }, 130_000);
 
   it('exercises cryptoslip_batch_payout, cryptoslip_reclaim_unclaimed, and cryptoslip_withdraw_referrals via MCP client', async () => {
     const mockTxHash = keccak256(stringToHex('mcp-batch-tx-1'));
@@ -641,6 +668,8 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
 
     const pocket = new PocketSlipVault({
       stateFilePath: null,
+      // No disk, so the keys must be derivable from an operator key, or every payout is refused (F-CLIENT-201).
+      operatorPrivateKey: deriveKey('mcp-op'),
       publicClient: mockPublicClient,
       policy: {
         maxPerCallUsdMicro: 2_000_000n,
@@ -930,6 +959,8 @@ describe('@cryptoslip/mcp PocketSlipVault & MCP Stdio Server (V-01..V-04)', () =
     // Wallet-funded cross-asset payHuman MUST still enforce the USD cap via cbBTC reference pricing ($50 > $0.50 cap)
     const walletFundedPocket = new PocketSlipVault({
       stateFilePath: null,
+      // No disk, so the keys must be derivable from an operator key, or every payout is refused (F-CLIENT-201).
+      operatorPrivateKey: deriveKey('mcp-3r-wallet-funded-op'),
       publicClient: mockPublicClient,
       policy: {
         maxPerCallUsdMicro: 500_000n,
