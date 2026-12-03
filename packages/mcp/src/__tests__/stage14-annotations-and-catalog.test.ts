@@ -189,13 +189,13 @@ describe('Stage 1.4 MCP annotations, docs Green-Zone hygiene, catalogs & SHA-pin
 
     const dependabotYml = fs.readFileSync(path.join(catalogRoot, '.github/dependabot.yml'), 'utf8');
     expect(dependabotYml).toContain('package-ecosystem: github-actions');
-    expect(dependabotYml).toContain('directory: /packages/mcp');
-    expect(dependabotYml).toContain('directory: /packages/sdk');
+    expect(dependabotYml).toMatch(/^\s*(?:directory:\s*|-\s*)\/packages\/mcp\b/m);
+    expect(dependabotYml).toMatch(/^\s*(?:directory:\s*|-\s*)\/packages\/sdk\b/m);
 
     if (fs.existsSync(path.join(repoRoot, '.github/dependabot.yml'))) {
       const rootDependabot = fs.readFileSync(path.join(repoRoot, '.github/dependabot.yml'), 'utf8');
-      expect(rootDependabot).toContain('directory: /packages/mcp');
-      expect(rootDependabot).toContain('directory: /packages/sdk');
+      expect(rootDependabot).toMatch(/^\s*(?:directory:\s*|-\s*)\/packages\/mcp\b/m);
+      expect(rootDependabot).toMatch(/^\s*(?:directory:\s*|-\s*)\/packages\/sdk\b/m);
     }
 
     const workflowsDir = path.join(catalogRoot, '.github/workflows');

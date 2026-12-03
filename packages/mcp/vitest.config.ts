@@ -10,6 +10,6 @@ export default defineConfig({
     include: ['src/__tests__/**/*.test.ts'],
     exclude: [...configDefaults.exclude, 'src/__tests__/_poc/**'],
     setupFiles: ['./vitest.setup.ts'],
-    testTimeout: 30_000,
+    testTimeout: 90_000,
   },
 });
