@@ -20,6 +20,10 @@ jobs:
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+      - name: Install, test, and build @cryptoslip/sdk & @cryptoslip/mcp
+        run: |
+          (cd packages/sdk && npm ci --workspaces=false --ignore-scripts --no-audit --no-fund && npm run build && npm test)
+          (cd packages/mcp && npm ci --workspaces=false --ignore-scripts --no-audit --no-fund && npm run build && npm test)
       - name: Ensure pinned npm CLI for Trusted Publishing (OIDC)
         run: |
           CUR_NPM=$(npm --version)
@@ -28,14 +32,6 @@ jobs:
             npm install -g npm@11.5.2 --ignore-scripts --no-audit --no-fund
           fi
           npm --version
-      - name: Install, test, and build @cryptoslip/sdk & @cryptoslip/mcp
-        run: |
-          npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
-          npm run build --prefix packages/sdk
-          npm test --prefix packages/sdk
-          npm ci --prefix packages/mcp --ignore-scripts --no-audit --no-fund
-          npm run build --prefix packages/mcp
-          npm test --prefix packages/mcp
       - name: Attempt OIDC publish of @cryptoslip/sdk@1.1.0 (if Trusted Publisher enabled)
         id: publish_sdk
         continue-on-error: true
@@ -76,7 +72,7 @@ jobs:
           fs.writeFileSync('packages/mcp/package.json', JSON.stringify(mcpPkg, null, 2) + '\n');
           EOF
             rm -rf packages/mcp/node_modules/@cryptoslip/sdk
-            npm install --prefix packages/mcp --no-package-lock --ignore-scripts --no-audit --no-fund
+          (cd packages/mcp && npm install --workspaces=false --no-package-lock --ignore-scripts --no-audit --no-fund)
           fi
       - name: Smoke-test compiled @cryptoslip/mcp CLI entrypoint & annotations before publish
         run: |
