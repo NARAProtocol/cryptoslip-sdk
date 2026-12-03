@@ -38,9 +38,23 @@ jobs:
         working-directory: packages/sdk
         run: npm publish --provenance --access public
       - name: Prepare publishable @cryptoslip/mcp@1.1.0 manifest (use @cryptoslip/sdk@1.1.0 or vendor SDK dist)
+        env:
+          SDK_PUBLISH_OUTCOME: ${{ steps.publish_sdk.outcome }}
         run: |
           SDK_VER=$(node -p "require('./packages/sdk/package.json').version")
-          if npm view "@cryptoslip/sdk@$SDK_VER" version >/dev/null 2>&1; then
+          SDK_ON_NPM=0
+          ATTEMPTS=1
+          if [ "$SDK_PUBLISH_OUTCOME" = "success" ]; then
+            ATTEMPTS=12
+          fi
+          for i in $(seq 1 "$ATTEMPTS"); do
+            if npm view "@cryptoslip/sdk@$SDK_VER" version >/dev/null 2>&1; then
+              SDK_ON_NPM=1
+              break
+            fi
+            [ "$i" -lt "$ATTEMPTS" ] && sleep 5
+          done
+          if [ "$SDK_ON_NPM" = "1" ]; then
             echo "Verified @cryptoslip/sdk@$SDK_VER on npm - linking dependency."
             SDK_VER="$SDK_VER" node --input-type=commonjs <<'EOF'
           const fs = require('fs');
@@ -71,8 +85,8 @@ jobs:
           }
           fs.writeFileSync('packages/mcp/package.json', JSON.stringify(mcpPkg, null, 2) + '\n');
           EOF
-            rm -rf packages/mcp/node_modules/@cryptoslip/sdk
-          (cd packages/mcp && npm install --workspaces=false --no-package-lock --ignore-scripts --no-audit --no-fund)
+            rm -rf packages/mcp/node_modules packages/mcp/package-lock.json
+            (cd packages/mcp && npm install --workspaces=false --no-package-lock --ignore-scripts --no-audit --no-fund)
           fi
       - name: Smoke-test compiled @cryptoslip/mcp CLI entrypoint & annotations before publish
         run: |
