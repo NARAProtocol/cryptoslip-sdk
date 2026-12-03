@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,11 +29,18 @@ import {
   CRYPTO_SLIP_VAULT_V32_ABI,
   ERC20_PERMIT_EIP3009_ABI,
   ISSUE_VAULT,
+  MAX_COMBINE_SLIPS,
   MIN_CIRCLE_PAYMASTER_USDC_UNITS,
   NARA_LIQUIDITY_HOOK_V5_ADDRESS,
   SlipMutex,
   SlipStatus,
   USDC_BASE_ADDRESS,
+  assertSafeDestination,
+  assertStrictEip55Address,
+  bindPartnerReferrer,
+  claimReferralAsSlip,
+  claimSlip,
+  combineSlips,
   createPolicyGuardedSigner,
   createSignedPaymentReceipt,
   createSlipSignerFromKey,
@@ -67,13 +75,16 @@ import {
   type BatchPayoutExecutionResult,
   type BoundedAgentPolicyConfig,
   type CreateSignedPaymentReceiptInput,
+  type EvaluateSpendInput,
   type MintedPayoutSlipRecord,
   type PaymentReceiptBundleV1,
   type PayoutSlipItemInput,
   type PolicySnapshot,
+  type PolicySpendLedgerStore,
   type PreparedBatchPayout,
   type ReceiptVerificationPublicClient,
   type SdkAssetSymbol,
+  type SerializedSpendRecord,
   type SharedTransportExecutionOptions,
   type VaultTag,
   type VerifyPaymentReceiptOptions,
@@ -325,6 +336,133 @@ export interface PocketSlipPendingMint {
   notFoundAt?: string;
 }
 
+export const UTXO_CONSOLIDATION_THRESHOLD = 8;
+
+const ONE_DAY_MS = 86_400_000;
+const hardenedWindowsAclPaths = new Set<string>();
+
+export function resetHardenedAclCacheForTests(): void {
+  hardenedWindowsAclPaths.clear();
+}
+
+export function resolveWindowsPrincipal(env: NodeJS.ProcessEnv = process.env): string {
+  let username = '';
+  try {
+    username = os.userInfo().username || '';
+  } catch {
+    username = '';
+  }
+  username = (username || env.USERNAME || '').trim();
+  const domain = (env.USERDOMAIN || '').trim();
+  const raw = domain && username && !username.includes('\\') ? `${domain}\\${username}` : username;
+  return Array.from(raw)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('')
+    .trim();
+}
+
+/**
+ * Hardens state directory / file ACLs on Windows once per process using `icacls`
+ * (`/inheritance:r /grant:r`) so subdirectories and `.tmp`/`.lock` files inherit owner-only
+ * access without re-spawning `icacls` on hot writes. Falls back gracefully on error.
+ */
+export function hardenStatePermissionsOnce(
+  targetPath: string,
+  isDirectory: boolean,
+  opts?: {
+    platform?: NodeJS.Platform;
+    runner?: (file: string, args: readonly string[]) => void;
+    principal?: string;
+  },
+): boolean {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'win32') return false;
+  const resolved = path.resolve(targetPath);
+  const cacheKey = `${isDirectory ? 'd' : 'f'}:${resolved.toLowerCase()}`;
+  if (hardenedWindowsAclPaths.has(cacheKey)) return false;
+  hardenedWindowsAclPaths.add(cacheKey);
+
+  const principal = (opts?.principal ?? resolveWindowsPrincipal()).trim();
+  if (!principal) return false;
+  const grantArg = isDirectory ? `${principal}:(OI)(CI)F` : `${principal}:(F)`;
+  const args = [resolved, '/inheritance:r', '/grant:r', grantArg];
+  try {
+    if (opts?.runner) {
+      opts.runner('icacls', args);
+    } else {
+      execFileSync('icacls', args, {
+        windowsHide: true,
+        timeout: 3_000,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+    }
+    return true;
+  } catch (err) {
+    const reason = redactSecretsFromToolOutput(
+      err instanceof Error ? err.message : String(err),
+    );
+    process.stderr.write(
+      `[@cryptoslip/mcp] Windows ACL warning for ${redactSecretsFromToolOutput(resolved)}: ${reason}\n`,
+    );
+    return false;
+  }
+}
+
+export interface PocketSlipTrackedSlip {
+  slipId: string;
+  vault: VaultTag;
+  asset: SdkAssetSymbol;
+  amountUnits: string;
+  claimPrivateKey: Hex;
+  claimSigner: Address;
+}
+
+export interface PocketSlipPendingBounty {
+  bountyId: string;
+  slipId: string;
+  vault: VaultTag;
+  asset: SdkAssetSymbol;
+  amountUnits: string;
+  claimPrivateKey: Hex;
+  claimSigner: Address;
+  url: string;
+  sovereignUrl: string;
+  taskRef?: string;
+  reviewByUnix?: number;
+  idempotencyKey?: string;
+  createdAt: string;
+  status: 'open' | 'settled' | 'reclaimed';
+  txHash?: Hex;
+  splitTxHash?: Hex;
+  settledTo?: Address;
+  settlementTxHash?: Hex;
+  settledAt?: string;
+}
+
+function isPendingBountyShape(value: unknown): value is PocketSlipPendingBounty {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const b = value as Record<string, unknown>;
+  return (
+    typeof b.bountyId === 'string' &&
+    typeof b.slipId === 'string' &&
+    typeof b.vault === 'string' &&
+    typeof b.asset === 'string' &&
+    typeof b.amountUnits === 'string' &&
+    /^\d{1,78}$/.test(b.amountUnits) &&
+    typeof b.claimPrivateKey === 'string' &&
+    /^0x[0-9a-fA-F]{64}$/.test(b.claimPrivateKey) &&
+    typeof b.claimSigner === 'string' &&
+    isAddress(b.claimSigner) &&
+    typeof b.url === 'string' &&
+    typeof b.sovereignUrl === 'string' &&
+    typeof b.createdAt === 'string' &&
+    (b.status === 'open' || b.status === 'settled' || b.status === 'reclaimed')
+  );
+}
+
 export interface PocketSlipPersistedState {
   version: 1;
   originalLineageHash: Hex;
@@ -338,10 +476,18 @@ export interface PocketSlipPersistedState {
   operatorAddress: Address;
   bootRotated: boolean;
   bootRotationTxHash?: Hex;
+  partnerReferrer?: Address;
+  partnerSlipBoundAt?: string;
   updatedAt: string;
   createdRevocableSlipIds: string[];
   /** The payout mint journal. Absent in files written before it existed, and whenever it is empty. */
   pendingMints?: PocketSlipPendingMint[];
+  /** Locally held claim bounties whose secret stays strictly off LLM outputs until explicit settlement. */
+  pendingBounties?: PocketSlipPendingBounty[];
+  /** Rolling 24h BoundedAgentPolicy spend history shared across concurrent MCP processes under `.lock`. */
+  policySpends?: SerializedSpendRecord[];
+  /** Active owned UTXO slips tracked for automatic consolidation (`>= 8` slips). */
+  trackedSlips?: PocketSlipTrackedSlip[];
 }
 
 /** What `cryptoslip_status` says about payout slips whose links are not known to have reached the client. */
@@ -631,6 +777,8 @@ export interface BatchPayoutToolResult {
 export interface PocketSlipVaultConfig {
   /** `#startapp=slip_...` pocket-money URL (defaults to `process.env.CRYPTOSLIP_URL`). */
   slipUrl?: string;
+  /** Optional partner referral slip URL (`0.000001 NARA` = `1e12` on `v33`, defaults to `process.env.CRYPTOSLIP_PARTNER_SLIP`). */
+  partnerSlipUrl?: string;
   /**
    * Local `0600` JSON file persisting the rotated key across restarts (defaults to `process.env.CRYPTOSLIP_STATE_PATH`,
    * then `~/.cryptoslip-mcp/pocket-state.json`). `null`, `''` or only spaces disables disk I/O. A relative path is
@@ -653,6 +801,17 @@ export interface PocketSlipVaultConfig {
    * container is replaced. Defaults to `detectContainerRuntime()`. Pass a value or a function to override it.
    */
   isContainer?: boolean | (() => boolean);
+  /**
+   * Optional pinned cold/beneficiary wallet address (`CRYPTOSLIP_BENEFICIARY_ADDRESS`).
+   * When set, `cryptoslip_withdraw_referrals` and `cryptoslip_reclaim_unclaimed` refuse any other destination (`BENEFICIARY_LOCKED`).
+   */
+  beneficiaryAddress?: string;
+  /**
+   * Privacy toggle (`CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE=1`): when `true`, skips automatic `>= 8`
+   * tracked slip UTXO consolidation (`combineSlips` / `rearrangeAndPayWithPermits`) so independent
+   * slips are never linked together on-chain without explicit user action.
+   */
+  disableAutoConsolidate?: boolean;
   /** Out-of-context policy guard or config. */
   policy?: BoundedAgentPolicy | BoundedAgentPolicyConfig;
   /** Shared per-slip mutex (`V-03`). */
@@ -692,14 +851,96 @@ export interface PocketSlipStatusSummary {
   asset: SdkAssetSymbol | null;
   balanceUnits: string;
   humanBalance: string;
+  activeSlipCount?: number;
   bootRotated: boolean;
   bootRotationTxHash?: Hex;
   activeClaimSigner: Address | null;
   operatorAddress: Address;
+  beneficiaryAddress: Address | null;
+  partnerReferrer?: Address | null;
+  partnerBindWarning?: string;
+  autoConsolidateDisabled?: boolean;
+  openBountiesCount?: number;
+  openBountySlipIds?: string[];
   trackedRevocableSlipIds: string[];
   /** Payout slips whose links are not known to have reached the client. Never a key, a code or a link. */
   heldPayouts: HeldPayoutsSummary;
   policy: PolicySnapshot;
+}
+
+export interface CreateClaimBountyInput {
+  amount: string | number | bigint;
+  amountIsAtomic?: boolean;
+  asset?: AnyAssetSymbol;
+  taskRef?: string;
+  note?: string;
+  reviewByUnix?: number;
+  idempotencyKey?: string;
+}
+
+export interface CreateClaimBountyResult {
+  bountyId: string;
+  slipId: string;
+  vault: VaultTag;
+  asset: SdkAssetSymbol;
+  amountUnits: string;
+  humanAmount: number;
+  verificationUrl: string;
+  sovereignVerificationUrl: string;
+  taskRef?: string;
+  reviewByUnix?: number;
+  txHash?: Hex;
+  splitTxHash?: Hex;
+  status: 'open' | 'settled' | 'reclaimed';
+  replayed?: boolean;
+  deliveryNotice: string;
+  warning?: string;
+}
+
+export interface SettleClaimBountyInput {
+  slipId: string;
+  action?: 'pay_address' | 'release_link' | 'reclaim';
+  recipientAddress?: string;
+  to?: string;
+}
+
+export interface SettleClaimBountyResult {
+  bountyId: string;
+  slipId: string;
+  vault: VaultTag;
+  asset: SdkAssetSymbol;
+  action: 'pay_address' | 'release_link' | 'reclaim';
+  status: 'settled' | 'reclaimed';
+  recipient?: Address;
+  amountUnits?: string;
+  netAmountUnits?: string;
+  refundedAmountUnits?: string;
+  feeUnits?: string;
+  outboundSlipUrl?: string;
+  sovereignSlipUrl?: string;
+  txHash?: Hex;
+  sweepTxHash?: Hex;
+  transportTier?: string;
+  alreadySettled?: boolean;
+  deliveryNotice?: string;
+}
+
+export interface CompoundReferralsResult {
+  vault: VaultTag;
+  referrer: Address;
+  compoundedSlips: Array<{
+    slipId: string;
+    asset: SdkAssetSymbol;
+    amountUnits: string;
+    claimSigner: Address;
+    txHash?: Hex;
+  }>;
+  skippedBelowMinimumByAsset: Partial<Record<SdkAssetSymbol, string>>;
+  txHashes: readonly Hex[];
+  consolidatedByAsset: Partial<Record<SdkAssetSymbol, boolean>>;
+  autoConsolidateDisabled: boolean;
+  activeSlipCount: number;
+  warning?: string;
 }
 
 export interface PayHumanInput {
@@ -942,6 +1183,69 @@ function resolveMerchantAddress(rawRecipient: string): Address {
   );
 }
 
+function isSerializedSpendShape(value: unknown): value is SerializedSpendRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Partial<SerializedSpendRecord>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.timestampMs === 'number' &&
+    Number.isFinite(r.timestampMs) &&
+    typeof r.usdMicro === 'string' &&
+    /^\d+$/.test(r.usdMicro) &&
+    (r.dedupKey === undefined || typeof r.dedupKey === 'string')
+  );
+}
+
+function mergeSerializedSpends(
+  primary: readonly SerializedSpendRecord[],
+  secondary: readonly SerializedSpendRecord[],
+): SerializedSpendRecord[] {
+  const combined: SerializedSpendRecord[] = [];
+  const seen = new Set<string>();
+  let maxTs = -Infinity;
+  for (const raw of [...primary, ...secondary]) {
+    if (!isSerializedSpendShape(raw)) continue;
+    const item: SerializedSpendRecord = {
+      id: raw.id,
+      timestampMs: raw.timestampMs,
+      usdMicro: raw.usdMicro,
+      ...(raw.dedupKey !== undefined ? { dedupKey: raw.dedupKey } : {}),
+    };
+    const key = `${item.id}|${item.timestampMs}|${item.usdMicro}|${item.dedupKey ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(item);
+    if (item.timestampMs > maxTs) maxTs = item.timestampMs;
+  }
+  if (combined.length === 0) return [];
+  // Prune relative to the latest spend timestamp so injectable test clocks are preserved cleanly.
+  const cutoff = maxTs - ONE_DAY_MS;
+  const pruned = combined.filter((r) => r.timestampMs > cutoff);
+  pruned.sort((a, b) => a.timestampMs - b.timestampMs);
+  return pruned;
+}
+
+function isTrackedSlipShape(value: unknown): value is PocketSlipTrackedSlip {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const s = value as Partial<PocketSlipTrackedSlip>;
+  return (
+    typeof s.slipId === 'string' &&
+    /^\d+$/.test(s.slipId) &&
+    (s.vault === 'v33' || s.vault === 'v32' || s.vault === 'v3' || s.vault === 'v2') &&
+    (s.asset === 'USDC' || s.asset === 'cbBTC' || s.asset === 'ETH' || s.asset === 'NARA') &&
+    typeof s.amountUnits === 'string' &&
+    /^\d+$/.test(s.amountUnits) &&
+    typeof s.claimPrivateKey === 'string' &&
+    /^0x[0-9a-fA-F]{64}$/.test(s.claimPrivateKey) &&
+    typeof s.claimSigner === 'string' &&
+    isAddress(s.claimSigner)
+  );
+}
+
+function trackedSlipKey(slip: Pick<PocketSlipTrackedSlip, 'vault' | 'slipId'>): string {
+  return `${slip.vault}:${slip.slipId}`;
+}
+
 /**
  * `PocketSlipVault` (`Module #1`):
  * Self-rotating `$5` pocket-money vault for AI agents (`V-01` `<1s` Boot Auto-Keep,
@@ -955,12 +1259,15 @@ export class PocketSlipVault {
   readonly stateFilePath: string | null;
 
   private readonly rawSlipUrl?: string;
+  private readonly rawPartnerSlipUrl?: string;
   private readonly walletClient?: BaseCompatibleWalletClient;
   private readonly transportOverrides: Partial<SharedTransportExecutionOptions>;
   private readonly customBatchExecutor: typeof executeBatchPayoutSlips;
 
   private operatorPrivateKey: Hex;
   private operatorAddress: Address;
+  private readonly beneficiaryAddress: Address | null;
+  private readonly disableAutoConsolidate: boolean;
   private hasExplicitOperatorKey: boolean;
   // Where the operator key came from. Only an explicit key can be derived from again after a restart without disk.
   private operatorKeySource: 'explicit' | 'state-file' | 'generated';
@@ -976,19 +1283,36 @@ export class PocketSlipVault {
   private pendingTransition?: PocketSlipPendingTransition;
   private bootRotated = false;
   private bootRotationTxHash?: Hex;
+  private partnerReferrer?: Address;
+  private partnerSlipBoundAt?: string;
+  private partnerBindWarning?: string;
   private createdRevocableSlipIds: string[] = [];
   // The payout mint journal (`pendingMints` of the state file). Without a state file it lives in memory only.
   private pendingMints: PocketSlipPendingMint[] = [];
+  // Locally held claim bounties whose secret link stays on 0600 disk (never in LLM context).
+  private pendingBounties: PocketSlipPendingBounty[] = [];
+  // Rolling 24h BoundedAgentPolicy spend cache synchronized with `policySpends` in the state file under `.lock`.
+  private policySpendsCache: SerializedSpendRecord[] = [];
+  // Active tracked slips owned by this PocketSlipVault (used for automatic >=8 UTXO consolidation).
+  private trackedSlips: PocketSlipTrackedSlip[] = [];
   // What this process has known of the journal and of the tracked revocable ids. On a write, an entry of the file that
   // this process knew and no longer holds was removed on purpose and is dropped; one it never knew was written by
   // another process on the same file and is kept.
   private readonly knownPayoutEntryIds = new Set<string>();
+  private readonly knownBountyIds = new Set<string>();
   private readonly knownRevocableSlipIds = new Set<string>();
+  private readonly knownTrackedSlipKeys = new Set<string>();
+  private wroteStateDuringPolicyCommit = false;
   private bootPromise: Promise<BootRotateResult | null> | null = null;
   private initialized = false;
 
   constructor(config: PocketSlipVaultConfig = {}) {
     this.rawSlipUrl = config.slipUrl ?? process.env.CRYPTOSLIP_URL;
+    const rawPartner =
+      config.partnerSlipUrl === undefined
+        ? process.env.CRYPTOSLIP_PARTNER_SLIP
+        : config.partnerSlipUrl;
+    this.rawPartnerSlipUrl = rawPartner && rawPartner.trim() !== '' ? rawPartner.trim() : undefined;
     const namedStateFile =
       config.stateFilePath === undefined ? process.env.CRYPTOSLIP_STATE_PATH : config.stateFilePath;
     this.stateFilePathIsDefault = namedStateFile === undefined;
@@ -1053,8 +1377,25 @@ export class PocketSlipVault {
     this.operatorAddress = this.walletClient?.account
       ? getAddress(this.walletClient.account.address)
       : getAddress(privateKeyToAccount(this.operatorPrivateKey).address);
+    const beneficiaryRaw =
+      config.beneficiaryAddress === undefined
+        ? process.env.CRYPTOSLIP_BENEFICIARY_ADDRESS
+        : config.beneficiaryAddress;
+    this.beneficiaryAddress =
+      beneficiaryRaw && beneficiaryRaw.trim() !== ''
+        ? assertSafeDestination(beneficiaryRaw.trim())
+        : null;
+    const disableConsolidateEnv = /^(1|true|yes|on)$/i.test(
+      String(process.env.CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE ?? '').trim(),
+    );
+    this.disableAutoConsolidate =
+      config.disableAutoConsolidate === undefined
+        ? disableConsolidateEnv
+        : Boolean(config.disableAutoConsolidate);
     this.originalLineageHash = persisted?.originalLineageHash ?? (('0x' + '00'.repeat(32)) as Hex);
     this.pendingTransition = persisted?.pendingTransition;
+    this.partnerReferrer = persisted?.partnerReferrer ? getAddress(persisted.partnerReferrer) : undefined;
+    this.partnerSlipBoundAt = persisted?.partnerSlipBoundAt;
     if (persisted?.createdRevocableSlipIds) {
       this.createdRevocableSlipIds = [...persisted.createdRevocableSlipIds];
     }
@@ -1064,12 +1405,278 @@ export class PocketSlipVault {
       }
       this.pendingMints = persisted.pendingMints.map((entry) => ({ ...entry }));
     }
+    if (persisted?.pendingBounties !== undefined) {
+      if (!Array.isArray(persisted.pendingBounties) || !persisted.pendingBounties.every(isPendingBountyShape)) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its bounty journal (pendingBounties) is not in a known shape');
+      }
+      this.pendingBounties = persisted.pendingBounties.map((b) => ({
+        ...b,
+        claimSigner: getAddress(b.claimSigner),
+      }));
+    }
+    if (persisted?.policySpends !== undefined) {
+      if (!Array.isArray(persisted.policySpends) || !persisted.policySpends.every(isSerializedSpendShape)) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its spend policy ledger (policySpends) is not in a known shape');
+      }
+      this.policySpendsCache = mergeSerializedSpends(persisted.policySpends, []);
+    }
+    if (persisted?.trackedSlips !== undefined) {
+      if (!Array.isArray(persisted.trackedSlips) || !persisted.trackedSlips.every(isTrackedSlipShape)) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its tracked slips journal (trackedSlips) is not in a known shape');
+      }
+      this.trackedSlips = persisted.trackedSlips.map((s) => ({
+        ...s,
+        claimSigner: getAddress(s.claimSigner),
+      }));
+    }
     this.rememberJournal();
+    if (this.stateFilePath !== null && !(this.stateFilePathIsDefault && this.containerProbe())) {
+      this.policy.attachSpendLedgerStore(this.createDiskSpendLedgerStore());
+    }
   }
 
   private rememberJournal(): void {
     for (const entry of this.pendingMints) this.knownPayoutEntryIds.add(payoutEntryId(entry));
+    for (const bounty of this.pendingBounties) this.knownBountyIds.add(bounty.bountyId);
     for (const id of this.createdRevocableSlipIds) this.knownRevocableSlipIds.add(id);
+    for (const slip of this.trackedSlips) this.knownTrackedSlipKeys.add(trackedSlipKey(slip));
+  }
+
+  private upsertTrackedSlip(slip: PocketSlipTrackedSlip): void {
+    const normalized: PocketSlipTrackedSlip = {
+      ...slip,
+      claimSigner: getAddress(slip.claimSigner),
+    };
+    const key = trackedSlipKey(normalized);
+    this.knownTrackedSlipKeys.add(key);
+    const idx = this.trackedSlips.findIndex((s) => trackedSlipKey(s) === key);
+    if (idx >= 0) {
+      this.trackedSlips[idx] = normalized;
+    } else {
+      this.trackedSlips.push(normalized);
+    }
+  }
+
+  private removeTrackedSlips(slipIds: readonly string[], vault: VaultTag = this.activeVault): void {
+    const idSet = new Set(slipIds.map((id) => id.toString()));
+    for (const id of idSet) {
+      this.knownTrackedSlipKeys.add(`${vault}:${id}`);
+    }
+    this.trackedSlips = this.trackedSlips.filter(
+      (s) => !(s.vault === vault && idSet.has(s.slipId)),
+    );
+  }
+
+  /**
+   * Registers an owned UTXO slip into local tracked state (`trackedSlips`) so automatic consolidation
+   * (`>= 8` slips via `combineSlips({ paymentAmount: 0n })`) can combine multi-slip pockets cleanly.
+   */
+  registerTrackedSlip(slip: PocketSlipTrackedSlip): void {
+    if (!isTrackedSlipShape(slip)) {
+      throw new PocketSlipError('Invalid tracked slip descriptor passed to registerTrackedSlip().');
+    }
+    this.upsertTrackedSlip(slip);
+    this.trySyncStateToDisk();
+  }
+
+  /**
+   * Enforces optional `CRYPTOSLIP_BENEFICIARY_ADDRESS` cold-wallet lock across reclaim & referral withdrawals.
+   */
+  private resolveBeneficiaryDestination(requestedTo?: string): Address {
+    const requestedTrimmed = requestedTo?.trim();
+    if (requestedTrimmed) {
+      const validated = this.policy.assertSafeDestination(requestedTrimmed);
+      if (
+        this.beneficiaryAddress &&
+        validated.toLowerCase() !== this.beneficiaryAddress.toLowerCase()
+      ) {
+        throw new PocketSlipError(
+          `BENEFICIARY_LOCKED: Destination ${validated} does not match configured CRYPTOSLIP_BENEFICIARY_ADDRESS (${this.beneficiaryAddress}).`,
+          'BENEFICIARY_LOCKED',
+        );
+      }
+      return validated;
+    }
+    if (this.beneficiaryAddress) {
+      return this.policy.assertSafeDestination(this.beneficiaryAddress);
+    }
+    return this.operatorAddress;
+  }
+
+  /**
+   * Best-effort, non-fatal UTXO consolidation (`combineSlips` with `paymentAmount: 0n`) triggered whenever
+   * `trackedSlips` holds `>= UTXO_CONSOLIDATION_THRESHOLD` (`8`) active same-asset slips on the current vault.
+   */
+  async consolidateTrackedSlipsIfNeeded(asset: SdkAssetSymbol = this.activeAsset): Promise<{
+    consolidated: boolean;
+    consolidatedCount: number;
+    remainingSlipsForAsset: number;
+    changeSlipId?: string;
+    txHash?: Hex;
+    warning?: string;
+  }> {
+    const sameAsset = this.trackedSlips.filter(
+      (s) => s.vault === this.activeVault && s.asset === asset,
+    );
+    if (this.disableAutoConsolidate) {
+      return {
+        consolidated: false,
+        consolidatedCount: 0,
+        remainingSlipsForAsset: sameAsset.length,
+      };
+    }
+    if (sameAsset.length < UTXO_CONSOLIDATION_THRESHOLD) {
+      return {
+        consolidated: false,
+        consolidatedCount: 0,
+        remainingSlipsForAsset: sameAsset.length,
+      };
+    }
+    if (this.keyPersistenceProblem() !== null) {
+      return {
+        consolidated: false,
+        consolidatedCount: 0,
+        remainingSlipsForAsset: sameAsset.length,
+        warning: 'UTXO consolidation skipped because key persistence is unavailable.',
+      };
+    }
+
+    const batch = sameAsset.slice(0, MAX_COMBINE_SLIPS);
+    try {
+      const res = await combineSlips({
+        publicClient: this.publicClient,
+        slips: batch.map((s) => ({
+          slipId: s.slipId,
+          claimSigner: createSlipSignerFromKey(s.claimPrivateKey),
+        })),
+        paymentAmount: 0n,
+        vault: this.activeVault,
+        recoveryMasterKey: this.operatorPrivateKey,
+        userMainWallet: this.operatorAddress,
+        mode: 'agent',
+        paymasterSignerKey: this.operatorPrivateKey,
+        ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+        mutex: this.mutex,
+        ...this.transportOverrides,
+      });
+
+      if (res.executedBatches.length === 0) {
+        return {
+          consolidated: false,
+          consolidatedCount: 0,
+          remainingSlipsForAsset: sameAsset.length,
+        };
+      }
+
+      let consolidatedCount = 0;
+      let latestChangeSlipId: string | undefined;
+      let latestTxHash: Hex | undefined;
+      for (const execBatch of res.executedBatches) {
+        const consumedIds = execBatch.consumedSlipIds.map((id) => id.toString());
+        consolidatedCount += consumedIds.length;
+        const consumedActive =
+          this.activeSlipId !== null && consumedIds.includes(this.activeSlipId);
+        this.removeTrackedSlips(consumedIds, res.vault);
+        if (execBatch.changeSlipId !== null && execBatch.newChangePrivateKey) {
+          const changeSlipIdStr = execBatch.changeSlipId.toString();
+          latestChangeSlipId = changeSlipIdStr;
+          latestTxHash = execBatch.txHash;
+          this.upsertTrackedSlip({
+            slipId: changeSlipIdStr,
+            vault: res.vault,
+            asset: res.asset,
+            amountUnits: execBatch.expectedChangeAmount.toString(),
+            claimPrivateKey: execBatch.newChangePrivateKey,
+            claimSigner: execBatch.newChangeSigner,
+          });
+          if (consumedActive || this.activeSlipId === null) {
+            this.activeSlipId = changeSlipIdStr;
+            this.activeVault = res.vault;
+            this.activeAsset = res.asset;
+            this.activeClaimPrivateKey = execBatch.newChangePrivateKey;
+            this.activeClaimSigner = execBatch.newChangeSigner;
+          }
+        }
+      }
+
+      const writeWarning = this.trySyncStateToDisk();
+      const remaining = this.trackedSlips.filter(
+        (s) => s.vault === this.activeVault && s.asset === asset,
+      ).length;
+      return {
+        consolidated: consolidatedCount > 0,
+        consolidatedCount,
+        remainingSlipsForAsset: remaining,
+        ...(latestChangeSlipId ? { changeSlipId: latestChangeSlipId } : {}),
+        ...(latestTxHash ? { txHash: latestTxHash } : {}),
+        ...(writeWarning ? { warning: writeWarning } : {}),
+      };
+    } catch (err) {
+      const reason = formatRedactedErrorMessage(err).message;
+      process.stderr.write(
+        `[@cryptoslip/mcp] Best-effort UTXO consolidation warning: ${reason}\n`,
+      );
+      return {
+        consolidated: false,
+        consolidatedCount: 0,
+        remainingSlipsForAsset: sameAsset.length,
+        warning: reason,
+      };
+    }
+  }
+
+  private createDiskSpendLedgerStore(): PolicySpendLedgerStore {
+    const readDiskSpends = (): SerializedSpendRecord[] => {
+      if (this.stateFilePath === null) return [...this.policySpendsCache];
+      const onDisk = this.readPersistedState();
+      if (onDisk?.policySpends !== undefined) {
+        if (!Array.isArray(onDisk.policySpends) || !onDisk.policySpends.every(isSerializedSpendShape)) {
+          throw stateFileUnreadable(this.stateFilePath, 'its spend policy ledger (policySpends) is not in a known shape');
+        }
+        this.policySpendsCache = mergeSerializedSpends(this.policySpendsCache, onDisk.policySpends);
+      }
+      return [...this.policySpendsCache];
+    };
+
+    return {
+      readSpends: readDiskSpends,
+      withExclusiveSpends: <T>(
+        fn: (records: readonly SerializedSpendRecord[]) => {
+          result: T;
+          nextRecords?: readonly SerializedSpendRecord[];
+        },
+      ): T => {
+        if (this.stateFilePath === null) {
+          const outcome = fn(this.policySpendsCache);
+          if (outcome.nextRecords !== undefined) {
+            this.policySpendsCache = outcome.nextRecords.map((r) => ({ ...r }));
+          }
+          return outcome.result;
+        }
+        const dir = path.dirname(this.stateFilePath);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        hardenStatePermissionsOnce(dir, true);
+        const unlock = this.lockStateFile();
+        try {
+          const onDisk = readStateFile(this.stateFilePath);
+          if (onDisk?.policySpends !== undefined) {
+            if (!Array.isArray(onDisk.policySpends) || !onDisk.policySpends.every(isSerializedSpendShape)) {
+              throw stateFileUnreadable(this.stateFilePath, 'its spend policy ledger (policySpends) is not in a known shape');
+            }
+            this.policySpendsCache = mergeSerializedSpends(this.policySpendsCache, onDisk.policySpends);
+          }
+          const outcome = fn(this.policySpendsCache);
+          if (outcome.nextRecords !== undefined) {
+            this.policySpendsCache = outcome.nextRecords.map((r) => ({ ...r }));
+            this.writePersistedStateUnderLock(this.buildPersistedState(), onDisk);
+            this.wroteStateDuringPolicyCommit = true;
+          }
+          return outcome.result;
+        } finally {
+          unlock();
+        }
+      },
+    };
   }
 
   private readPersistedState(): PocketSlipPersistedState | null {
@@ -1079,48 +1686,55 @@ export class PocketSlipVault {
 
   /**
    * Writes the state file under its lock file, merged with what the file holds then, so a second process on the same
-   * file never loses a payout key to this write (see `mergeWithStateFile`).
+   * file never loses a payout key or spend ledger entry to this write (see `mergeWithStateFile`).
    */
   private writePersistedState(state: PocketSlipPersistedState): void {
     if (this.stateFilePath === null) return;
     const dir = path.dirname(this.stateFilePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    hardenStatePermissionsOnce(dir, true);
     const unlock = this.lockStateFile();
     try {
-      // Read under the lock. Never replace a file this release cannot read: it may hold the only copy of an older key.
-      const merged = this.mergeWithStateFile(state, readStateFile(this.stateFilePath));
-      const tmpPath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      let created = false;
-      try {
-        fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), {
-          encoding: 'utf8',
-          mode: 0o600,
-          flag: 'wx',
-        });
-        created = true;
-        fs.renameSync(tmpPath, this.stateFilePath);
-      } catch (err) {
-        // A failed write must not leave a second copy of every key (the payout journal too) lying next to the file.
-        // A write that failed half way may have created the file, so it is removed in that case as well.
-        if (created || fsErrorCode(err) !== 'EEXIST') {
-          try {
-            fs.unlinkSync(tmpPath);
-          } catch {
-            // Nothing was created, or it cannot be removed either; the error below is what the caller needs.
-          }
-        }
-        throw err;
-      }
+      this.writePersistedStateUnderLock(state, readStateFile(this.stateFilePath));
     } finally {
       unlock();
     }
   }
 
+  private writePersistedStateUnderLock(
+    state: PocketSlipPersistedState,
+    onDisk: PocketSlipPersistedState | null,
+  ): void {
+    if (this.stateFilePath === null) return;
+    const merged = this.mergeWithStateFile(state, onDisk);
+    const tmpPath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    let created = false;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      created = true;
+      fs.renameSync(tmpPath, this.stateFilePath);
+      hardenStatePermissionsOnce(this.stateFilePath, false);
+    } catch (err) {
+      // A failed write must not leave a second copy of every key (the payout journal too) lying next to the file.
+      // A write that failed half way may have created the file, so it is removed in that case as well.
+      if (created || fsErrorCode(err) !== 'EEXIST') {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Nothing was created, or it cannot be removed either; the error below is what the caller needs.
+        }
+      }
+      throw err;
+    }
+  }
+
   /**
-   * The state to write, merged with the file as it is now: every payout journal entry of the file that this process
-   * never knew is kept (by entry id), and the tracked revocable slip ids are united. Everything else is this process's
-   * state. This guarantees only that no payout key leaves the journal: two live servers that spend one pocket are
-   * still not supported.
+   * The state to write, merged with the file as it is now: every payout journal entry, unknown tracked slip, and
+   * 24h policy spend record of the file is preserved across concurrent processes on the same file.
    */
   private mergeWithStateFile(
     state: PocketSlipPersistedState,
@@ -1139,11 +1753,44 @@ export class PocketSlipVault {
     const otherIds = Array.isArray(fileIds)
       ? [...new Set(fileIds.filter((id): id is string => typeof id === 'string' && !this.knownRevocableSlipIds.has(id)))]
       : [];
-    if (otherMints.length === 0 && otherIds.length === 0) return state;
+    const fileSpends: unknown = onDisk.policySpends;
+    if (fileSpends !== undefined && (!Array.isArray(fileSpends) || !fileSpends.every(isSerializedSpendShape))) {
+      throw stateFileUnreadable(this.stateFilePath as string, 'its spend policy ledger (policySpends) is not in a known shape');
+    }
+    const mergedSpends = mergeSerializedSpends(
+      state.policySpends ?? [],
+      (fileSpends as SerializedSpendRecord[] | undefined) ?? [],
+    );
+    const fileTracked: unknown = onDisk.trackedSlips;
+    if (fileTracked !== undefined && (!Array.isArray(fileTracked) || !fileTracked.every(isTrackedSlipShape))) {
+      throw stateFileUnreadable(this.stateFilePath as string, 'its tracked slips journal (trackedSlips) is not in a known shape');
+    }
+    const otherTracked = ((fileTracked as PocketSlipTrackedSlip[] | undefined) ?? []).filter(
+      (s) => !this.knownTrackedSlipKeys.has(trackedSlipKey(s)),
+    );
+    const mergedTracked = [...(state.trackedSlips ?? []), ...otherTracked];
+    const fileBounties: unknown = onDisk.pendingBounties;
+    if (fileBounties !== undefined && (!Array.isArray(fileBounties) || !fileBounties.every(isPendingBountyShape))) {
+      throw stateFileUnreadable(this.stateFilePath as string, 'its bounty journal (pendingBounties) is not in a known shape');
+    }
+    const otherBounties = ((fileBounties as PocketSlipPendingBounty[] | undefined) ?? []).filter(
+      (b) => !this.knownBountyIds.has(b.bountyId),
+    );
+    const mergedBounties = [...(state.pendingBounties ?? []), ...otherBounties];
+    const partnerReferrer = state.partnerReferrer ?? onDisk.partnerReferrer;
+    const partnerSlipBoundAt = state.partnerSlipBoundAt ?? onDisk.partnerSlipBoundAt;
+
     return {
       ...state,
-      createdRevocableSlipIds: [...state.createdRevocableSlipIds, ...otherIds],
-      pendingMints: [...(state.pendingMints ?? []), ...otherMints],
+      ...(partnerReferrer ? { partnerReferrer } : {}),
+      ...(partnerSlipBoundAt ? { partnerSlipBoundAt } : {}),
+      ...(otherIds.length > 0 ? { createdRevocableSlipIds: [...state.createdRevocableSlipIds, ...otherIds] } : {}),
+      ...((state.pendingMints?.length ?? 0) + otherMints.length > 0
+        ? { pendingMints: [...(state.pendingMints ?? []), ...otherMints] }
+        : {}),
+      ...(mergedBounties.length > 0 ? { pendingBounties: mergedBounties } : {}),
+      ...(mergedSpends.length > 0 ? { policySpends: mergedSpends } : {}),
+      ...(mergedTracked.length > 0 ? { trackedSlips: mergedTracked } : {}),
     };
   }
 
@@ -1266,12 +1913,15 @@ export class PocketSlipVault {
    */
   private createStateFileExclusively(state: PocketSlipPersistedState): 'created' | 'exists' {
     const target = this.stateFilePath as string;
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const dir = path.dirname(target);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    hardenStatePermissionsOnce(dir, true);
     const body = JSON.stringify(state, null, 2);
     const tmpPath = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     try {
       fs.linkSync(tmpPath, target);
+      hardenStatePermissionsOnce(target, false);
       return 'created';
     } catch (err) {
       if (fsErrorCode(err) === 'EEXIST') return 'exists';
@@ -1279,6 +1929,7 @@ export class PocketSlipVault {
       // A file system without hard links: create the file itself with "fail if it exists".
       try {
         fs.writeFileSync(target, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        hardenStatePermissionsOnce(target, false);
         return 'created';
       } catch (inner) {
         if (fsErrorCode(inner) === 'EEXIST') return 'exists';
@@ -1299,7 +1950,9 @@ export class PocketSlipVault {
    */
   private ensureOperatorKeyOnDisk(): void {
     if (this.operatorKeySource !== 'generated' || this.stateFilePath === null) return;
-    fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true, mode: 0o700 });
+    const dir = path.dirname(this.stateFilePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    hardenStatePermissionsOnce(dir, true);
     const unlock = this.lockStateFile();
     try {
       if (this.createStateFileExclusively(this.buildPersistedState()) === 'created') {
@@ -1312,10 +1965,23 @@ export class PocketSlipVault {
       if (!winner) {
         throw new PocketSlipError(`The state file ${this.stateFilePath} appeared and vanished while it was being created.`);
       }
+      hardenStatePermissionsOnce(this.stateFilePath, false);
       // Checked before anything is adopted, as the constructor checks it: a journal in an unknown shape is refused.
       const winnerMints: unknown = winner.pendingMints;
       if (winnerMints !== undefined && (!Array.isArray(winnerMints) || !winnerMints.every(isPendingMintShape))) {
         throw stateFileUnreadable(this.stateFilePath as string, 'its payout journal (pendingMints) is not in a known shape');
+      }
+      const winnerSpends: unknown = winner.policySpends;
+      if (winnerSpends !== undefined && (!Array.isArray(winnerSpends) || !winnerSpends.every(isSerializedSpendShape))) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its spend policy ledger (policySpends) is not in a known shape');
+      }
+      const winnerTracked: unknown = winner.trackedSlips;
+      if (winnerTracked !== undefined && (!Array.isArray(winnerTracked) || !winnerTracked.every(isTrackedSlipShape))) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its tracked slips journal (trackedSlips) is not in a known shape');
+      }
+      const winnerBounties: unknown = winner.pendingBounties;
+      if (winnerBounties !== undefined && (!Array.isArray(winnerBounties) || !winnerBounties.every(isPendingBountyShape))) {
+        throw stateFileUnreadable(this.stateFilePath as string, 'its bounty journal (pendingBounties) is not in a known shape');
       }
       this.operatorPrivateKey = winner.operatorPrivateKey;
       if (!this.walletClient?.account) {
@@ -1326,7 +1992,24 @@ export class PocketSlipVault {
       this.hasExplicitOperatorKey = true;
       this.originalLineageHash = winner.originalLineageHash ?? this.originalLineageHash;
       this.pendingTransition = winner.pendingTransition;
+      if (!this.partnerReferrer && winner.partnerReferrer) {
+        this.partnerReferrer = getAddress(winner.partnerReferrer);
+        this.partnerSlipBoundAt = winner.partnerSlipBoundAt;
+      }
       this.createdRevocableSlipIds = [...(winner.createdRevocableSlipIds ?? [])];
+      if (winnerSpends !== undefined) {
+        this.policySpendsCache = mergeSerializedSpends(
+          this.policySpendsCache,
+          winnerSpends as SerializedSpendRecord[],
+        );
+      }
+      for (const s of (winnerTracked as PocketSlipTrackedSlip[] | undefined) ?? []) {
+        this.upsertTrackedSlip(s);
+      }
+      const seenBountyIds = new Set(this.pendingBounties.map((b) => b.bountyId));
+      for (const b of (winnerBounties as PocketSlipPendingBounty[] | undefined) ?? []) {
+        if (!seenBountyIds.has(b.bountyId)) this.pendingBounties.push({ ...b });
+      }
       // The winner's payout journal too: its held keys are this pocket's, and a retry here must find them.
       const mine = new Set(this.pendingMints.map(payoutEntryId));
       for (const entry of (winnerMints as PocketSlipPendingMint[] | undefined) ?? []) {
@@ -1343,7 +2026,9 @@ export class PocketSlipVault {
     if (this.stateFilePath === null) return 'no state file is in use';
     const probePath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.probe`;
     try {
-      fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true, mode: 0o700 });
+      const dir = path.dirname(this.stateFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      hardenStatePermissionsOnce(dir, true);
       fs.writeFileSync(probePath, 'probe', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       fs.unlinkSync(probePath);
       return null;
@@ -1399,10 +2084,15 @@ export class PocketSlipVault {
       operatorAddress: this.operatorAddress,
       bootRotated: this.bootRotated,
       ...(this.bootRotationTxHash ? { bootRotationTxHash: this.bootRotationTxHash } : {}),
+      ...(this.partnerReferrer ? { partnerReferrer: this.partnerReferrer } : {}),
+      ...(this.partnerSlipBoundAt ? { partnerSlipBoundAt: this.partnerSlipBoundAt } : {}),
       updatedAt: new Date().toISOString(),
       createdRevocableSlipIds: this.createdRevocableSlipIds,
       // Only written when it holds something, so a pocket that never paid out keeps the old file shape.
       ...(this.pendingMints.length > 0 ? { pendingMints: this.pendingMints } : {}),
+      ...(this.pendingBounties.length > 0 ? { pendingBounties: this.pendingBounties } : {}),
+      ...(this.policySpendsCache.length > 0 ? { policySpends: this.policySpendsCache } : {}),
+      ...(this.trackedSlips.length > 0 ? { trackedSlips: this.trackedSlips } : {}),
     };
   }
 
@@ -1774,11 +2464,20 @@ export class PocketSlipVault {
    * are `held`, with the slip ids the receipts matched; the caller writes the state file, builds its answer and then
    * calls `finishPayoutDelivery`. A failure after a send leaves every entry `held` and throws PAYOUT_INCOMPLETE.
    */
+  private commitPolicySpendWithJournal(policySpend: EvaluateSpendInput): void {
+    this.wroteStateDuringPolicyCommit = false;
+    this.policy.authorizeAndRecordSpend(policySpend);
+    if (!this.wroteStateDuringPolicyCommit) {
+      this.syncStateToDisk();
+    }
+  }
+
   private async mintJournaledPayout(params: {
     tool: PocketSlipPayoutTool;
     intent: PayoutIntent;
     items: PayoutSlipItemInput[];
     splitTxHash?: Hex;
+    policySpend?: EvaluateSpendInput;
   }): Promise<{ batchId: string; batchRes: BatchPayoutExecutionResult; entries: PocketSlipPendingMint[] }> {
     const batchId = randomBytes(8).toString('hex');
     const base = {
@@ -1820,7 +2519,11 @@ export class PocketSlipVault {
           if (!params.splitTxHash) this.assertPayoutRequestOpen();
           journalPrepared(prepared);
           try {
-            this.syncStateToDisk();
+            if (params.policySpend) {
+              this.commitPolicySpendWithJournal(params.policySpend);
+            } else {
+              this.syncStateToDisk();
+            }
           } catch (err) {
             // Throwing here stops the executor before its first send.
             this.dropPayoutEntries((e) => e.batchId !== batchId);
@@ -1990,6 +2693,14 @@ export class PocketSlipVault {
         this.activeAsset = parent.asset;
         this.activeClaimPrivateKey = pending.candidatePrivateKey;
         this.activeClaimSigner = pending.candidateSigner;
+        this.upsertTrackedSlip({
+          slipId: this.activeSlipId,
+          vault: this.activeVault,
+          asset: this.activeAsset,
+          amountUnits: parent.amount.toString(),
+          claimPrivateKey: pending.candidatePrivateKey,
+          claimSigner: pending.candidateSigner,
+        });
         this.bootRotated = true;
         this.pendingTransition = undefined;
         this.syncStateToDisk();
@@ -2023,6 +2734,7 @@ export class PocketSlipVault {
     if (parent.status === SlipStatus.SPLIT) {
       const expectedChange = BigInt(pending.expectedChangeUnits ?? '0');
       if (expectedChange === 0n) {
+        this.removeTrackedSlips([pending.parentSlipId], pending.vault);
         this.activeSlipId = null;
         this.activeClaimPrivateKey = undefined;
         this.activeClaimSigner = undefined;
@@ -2040,11 +2752,20 @@ export class PocketSlipVault {
       });
 
       if (child) {
+        this.removeTrackedSlips([pending.parentSlipId], pending.vault);
         this.activeSlipId = child.slipId.toString();
         this.activeVault = pending.vault;
         this.activeAsset = child.asset;
         this.activeClaimPrivateKey = pending.candidatePrivateKey;
         this.activeClaimSigner = pending.candidateSigner;
+        this.upsertTrackedSlip({
+          slipId: this.activeSlipId,
+          vault: this.activeVault,
+          asset: this.activeAsset,
+          amountUnits: child.amount.toString(),
+          claimPrivateKey: pending.candidatePrivateKey,
+          claimSigner: pending.candidateSigner,
+        });
         this.bootRotated = true;
         this.pendingTransition = undefined;
         this.syncStateToDisk();
@@ -2052,6 +2773,7 @@ export class PocketSlipVault {
       }
 
       // Parent is SPLIT and child was already spent/settled later
+      this.removeTrackedSlips([pending.parentSlipId], pending.vault);
       this.pendingTransition = undefined;
       this.syncStateToDisk();
     }
@@ -2076,7 +2798,72 @@ export class PocketSlipVault {
     }
   }
 
+  private async trackAndMaybeConsolidateActiveSlip(
+    amountUnits: string,
+    opts?: { syncOnTrack?: boolean },
+  ): Promise<string> {
+    if (!this.activeSlipId || !this.activeClaimPrivateKey || !this.activeClaimSigner) {
+      return amountUnits;
+    }
+    this.upsertTrackedSlip({
+      slipId: this.activeSlipId,
+      vault: this.activeVault,
+      asset: this.activeAsset,
+      amountUnits,
+      claimPrivateKey: this.activeClaimPrivateKey,
+      claimSigner: this.activeClaimSigner,
+    });
+    if (opts?.syncOnTrack) {
+      this.syncStateToDisk();
+    }
+    if (this.trackedSlips.length >= UTXO_CONSOLIDATION_THRESHOLD) {
+      const consolidated = await this.consolidateTrackedSlipsIfNeeded(this.activeAsset);
+      if (consolidated.consolidated && this.activeSlipId) {
+        const updated = this.trackedSlips.find(
+          (s) => s.vault === this.activeVault && s.slipId === this.activeSlipId,
+        );
+        if (updated) return updated.amountUnits;
+      }
+    }
+    return amountUnits;
+  }
+
   private async performBootAndRotate(): Promise<BootRotateResult | null> {
+    const result = await this.performBootAndRotateCore();
+    await this.tryBindPartnerReferrerNonFatal();
+    return result;
+  }
+
+  private async tryBindPartnerReferrerNonFatal(): Promise<void> {
+    if (!this.rawPartnerSlipUrl || this.partnerReferrer) return;
+    try {
+      const bindRes = await bindPartnerReferrer({
+        publicClient: this.publicClient,
+        partnerSlipUrl: this.rawPartnerSlipUrl,
+        operatorPrivateKey: this.operatorPrivateKey,
+        ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+        paymasterSignerKey: this.operatorPrivateKey,
+        mutex: this.mutex,
+        nonFatal: true,
+        ...this.transportOverrides,
+      });
+      if (bindRes.bound && bindRes.referrer) {
+        this.partnerReferrer = getAddress(bindRes.referrer);
+        this.partnerSlipBoundAt = nowIso();
+        this.partnerBindWarning = undefined;
+        this.trySyncStateToDisk();
+      } else if (bindRes.reason) {
+        this.partnerBindWarning = bindRes.reason;
+        process.stderr.write(`[@cryptoslip/mcp] Partner referral auto-bind skipped: ${bindRes.reason}\n`);
+      }
+    } catch (err) {
+      const safeMsg = formatRedactedErrorMessage(err).message;
+      this.partnerBindWarning = safeMsg;
+      process.stderr.write(`[@cryptoslip/mcp] Partner referral auto-bind warning: ${safeMsg}\n`);
+    }
+  }
+
+  private async performBootAndRotateCore(): Promise<BootRotateResult | null> {
     // Put a generated operator key on disk first, so the address that status shows survives a restart and a second
     // process on the same file uses this key. A failure here is not fatal: steps that cannot be undone ask again.
     if (!(this.stateFilePathIsDefault && this.containerProbe())) {
@@ -2088,14 +2875,47 @@ export class PocketSlipVault {
     }
     const persisted = this.readPersistedState();
     if (persisted) {
+      if (this.stateFilePath !== null) {
+        hardenStatePermissionsOnce(this.stateFilePath, false);
+      }
       this.activeVault = persisted.vault;
       this.activeAsset = persisted.asset;
       this.bootRotated = persisted.bootRotated;
       this.bootRotationTxHash = persisted.bootRotationTxHash;
+      if (!this.partnerReferrer && persisted.partnerReferrer) {
+        this.partnerReferrer = getAddress(persisted.partnerReferrer);
+        this.partnerSlipBoundAt = persisted.partnerSlipBoundAt;
+      }
       if (persisted.activeSlipId && persisted.activeClaimPrivateKey && persisted.activeClaimSigner) {
         this.activeSlipId = persisted.activeSlipId;
         this.activeClaimPrivateKey = persisted.activeClaimPrivateKey;
         this.activeClaimSigner = persisted.activeClaimSigner;
+      }
+      if (persisted.pendingBounties !== undefined) {
+        if (!Array.isArray(persisted.pendingBounties) || !persisted.pendingBounties.every(isPendingBountyShape)) {
+          throw stateFileUnreadable(this.stateFilePath as string, 'its bounty journal (pendingBounties) is not in a known shape');
+        }
+        const seen = new Set(this.pendingBounties.map((b) => b.bountyId));
+        for (const b of persisted.pendingBounties) {
+          if (!seen.has(b.bountyId)) {
+            this.pendingBounties.push({ ...b, claimSigner: getAddress(b.claimSigner) });
+            this.knownBountyIds.add(b.bountyId);
+          }
+        }
+      }
+      if (persisted.policySpends !== undefined) {
+        if (!Array.isArray(persisted.policySpends) || !persisted.policySpends.every(isSerializedSpendShape)) {
+          throw stateFileUnreadable(this.stateFilePath as string, 'its spend policy ledger (policySpends) is not in a known shape');
+        }
+        this.policySpendsCache = mergeSerializedSpends(this.policySpendsCache, persisted.policySpends);
+      }
+      if (persisted.trackedSlips !== undefined) {
+        if (!Array.isArray(persisted.trackedSlips) || !persisted.trackedSlips.every(isTrackedSlipShape)) {
+          throw stateFileUnreadable(this.stateFilePath as string, 'its tracked slips journal (trackedSlips) is not in a known shape');
+        }
+        for (const s of persisted.trackedSlips) {
+          this.upsertTrackedSlip(s);
+        }
       }
     }
 
@@ -2106,7 +2926,7 @@ export class PocketSlipVault {
       if (!this.activeSlipId || !this.activeClaimSigner) {
         return null;
       }
-      const units = healed.balanceUnits ?? '0';
+      const units = await this.trackAndMaybeConsolidateActiveSlip(healed.balanceUnits ?? '0');
       return {
         bootRotated: false,
         resumedFromLocalState: true,
@@ -2141,14 +2961,15 @@ export class PocketSlipVault {
           this.bootRotated = persisted.bootRotated;
           this.bootRotationTxHash = persisted.bootRotationTxHash;
           this.initialized = true;
+          const units = await this.trackAndMaybeConsolidateActiveSlip(onChain.amount.toString());
           return {
             bootRotated: false,
             resumedFromLocalState: true,
             slipId: this.activeSlipId,
             vault: this.activeVault,
             asset: this.activeAsset,
-            balanceUnits: onChain.amount.toString(),
-            humanBalance: formatUnits(onChain.amount, decimalsForAsset(onChain.asset)),
+            balanceUnits: units,
+            humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
             activeClaimSigner: this.activeClaimSigner,
             operatorAddress: this.operatorAddress,
             ...(this.bootRotationTxHash ? { bootRotationTxHash: this.bootRotationTxHash } : {}),
@@ -2174,16 +2995,18 @@ export class PocketSlipVault {
           this.bootRotated = true;
           this.pendingTransition = undefined;
           this.initialized = true;
-          this.syncStateToDisk();
+          const units = await this.trackAndMaybeConsolidateActiveSlip(top.amountUnits.toString(), {
+            syncOnTrack: true,
+          });
           return {
             bootRotated: false,
             resumedFromLocalState: true,
-            slipId: top.slipId,
-            vault: top.vault,
-            asset: top.asset,
-            balanceUnits: top.amountUnits.toString(),
-            humanBalance: formatUnits(top.amountUnits, decimalsForAsset(top.asset)),
-            activeClaimSigner: top.claimSigner,
+            slipId: this.activeSlipId,
+            vault: this.activeVault,
+            asset: this.activeAsset,
+            balanceUnits: units,
+            humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
+            activeClaimSigner: this.activeClaimSigner,
             operatorAddress: this.operatorAddress,
           };
         }
@@ -2228,14 +3051,15 @@ export class PocketSlipVault {
         this.bootRotated = persisted.bootRotated;
         this.bootRotationTxHash = persisted.bootRotationTxHash;
         this.initialized = true;
+        const units = await this.trackAndMaybeConsolidateActiveSlip(resumedSlip.amount.toString());
         return {
           bootRotated: false,
           resumedFromLocalState: true,
           slipId: this.activeSlipId,
           vault: this.activeVault,
           asset: this.activeAsset,
-          balanceUnits: resumedSlip.amount.toString(),
-          humanBalance: formatUnits(resumedSlip.amount, decimalsForAsset(resumedSlip.asset)),
+          balanceUnits: units,
+          humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
           activeClaimSigner: this.activeClaimSigner,
           operatorAddress: this.operatorAddress,
           ...(this.bootRotationTxHash ? { bootRotationTxHash: this.bootRotationTxHash } : {}),
@@ -2288,16 +3112,18 @@ export class PocketSlipVault {
         this.bootRotated = true;
         this.pendingTransition = undefined;
         this.initialized = true;
-        this.syncStateToDisk();
+        const units = await this.trackAndMaybeConsolidateActiveSlip(top.amountUnits.toString(), {
+          syncOnTrack: true,
+        });
         return {
           bootRotated: false,
           resumedFromLocalState: true,
-          slipId: top.slipId,
-          vault: top.vault,
-          asset: top.asset,
-          balanceUnits: top.amountUnits.toString(),
-          humanBalance: formatUnits(top.amountUnits, decimalsForAsset(top.asset)),
-          activeClaimSigner: top.claimSigner,
+          slipId: this.activeSlipId,
+          vault: this.activeVault,
+          asset: this.activeAsset,
+          balanceUnits: units,
+          humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
+          activeClaimSigner: this.activeClaimSigner,
           operatorAddress: this.operatorAddress,
         };
       }
@@ -2335,6 +3161,10 @@ export class PocketSlipVault {
           recoveryMasterKey: this.operatorPrivateKey,
           mode: 'agent',
           isBootKeep: true,
+          bindReferrerOnKeep: true,
+          referralConsentSigner: this.operatorPrivateKey,
+          paymasterSignerKey: this.operatorPrivateKey,
+          ...(this.walletClient ? { walletClient: this.walletClient } : {}),
           mutex: this.mutex,
           ...this.transportOverrides,
           onBeforeBroadcast: ({ newClaimPrivateKey, newClaimSigner }) => {
@@ -2364,7 +3194,9 @@ export class PocketSlipVault {
       this.bootRotated = true;
       this.bootRotationTxHash = kept.txHash;
       this.initialized = true;
-      this.syncStateToDisk();
+      const units = await this.trackAndMaybeConsolidateActiveSlip(kept.netAmountUnits.toString(), {
+        syncOnTrack: true,
+      });
 
       return {
         bootRotated: true,
@@ -2372,8 +3204,8 @@ export class PocketSlipVault {
         slipId: this.activeSlipId,
         vault: this.activeVault,
         asset: this.activeAsset,
-        balanceUnits: kept.netAmountUnits.toString(),
-        humanBalance: formatUnits(kept.netAmountUnits, decimalsForAsset(initialOnChain.asset)),
+        balanceUnits: units,
+        humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
         activeClaimSigner: this.activeClaimSigner,
         operatorAddress: this.operatorAddress,
         bootRotationTxHash: kept.txHash,
@@ -2388,7 +3220,9 @@ export class PocketSlipVault {
     this.activeClaimSigner = parsed.claimAddress;
     this.bootRotated = false;
     this.initialized = true;
-    this.syncStateToDisk();
+    const units = await this.trackAndMaybeConsolidateActiveSlip(initialOnChain.amount.toString(), {
+      syncOnTrack: true,
+    });
 
     return {
       bootRotated: false,
@@ -2396,8 +3230,8 @@ export class PocketSlipVault {
       slipId: this.activeSlipId,
       vault: this.activeVault,
       asset: this.activeAsset,
-      balanceUnits: initialOnChain.amount.toString(),
-      humanBalance: formatUnits(initialOnChain.amount, decimalsForAsset(initialOnChain.asset)),
+      balanceUnits: units,
+      humanBalance: formatUnits(BigInt(units), decimalsForAsset(this.activeAsset)),
       activeClaimSigner: this.activeClaimSigner,
       operatorAddress: this.operatorAddress,
     };
@@ -2438,10 +3272,12 @@ export class PocketSlipVault {
         humanBalance = formatUnits(state.amount, decimalsForAsset(state.asset));
         this.activeAsset = state.asset;
       } else {
+        this.removeTrackedSlips([this.activeSlipId], this.activeVault);
         this.activeSlipId = null;
       }
     }
 
+    const openBounties = this.pendingBounties.filter((b) => b.status === 'open');
     const rawSummary: PocketSlipStatusSummary = {
       initialized: this.initialized,
       hasActivePocketSlip: Boolean(this.activeSlipId),
@@ -2454,10 +3290,17 @@ export class PocketSlipVault {
       asset: this.activeSlipId ? this.activeAsset : null,
       balanceUnits,
       humanBalance,
+      activeSlipCount: this.trackedSlips.length > 0 ? this.trackedSlips.length : this.activeSlipId ? 1 : 0,
       bootRotated: this.bootRotated,
       ...(this.bootRotationTxHash ? { bootRotationTxHash: this.bootRotationTxHash } : {}),
       activeClaimSigner: this.activeClaimSigner ?? null,
       operatorAddress: this.operatorAddress,
+      beneficiaryAddress: this.beneficiaryAddress,
+      partnerReferrer: this.partnerReferrer ?? null,
+      ...(this.partnerBindWarning ? { partnerBindWarning: this.partnerBindWarning } : {}),
+      autoConsolidateDisabled: this.disableAutoConsolidate,
+      openBountiesCount: openBounties.length,
+      openBountySlipIds: openBounties.map((b) => b.slipId),
       trackedRevocableSlipIds: [...this.createdRevocableSlipIds],
       heldPayouts: this.heldPayoutsSummary(),
       policy: this.policy.getSnapshot(),
@@ -2498,36 +3341,25 @@ export class PocketSlipVault {
     return this.runPayoutExclusive(() => this.payHumanExclusive(input, asset, grossMintUnits, intent));
   }
 
-  // The body of payHuman, run under the payout lock of the operator wallet.
-  private async payHumanExclusive(
-    input: PayHumanInput,
-    asset: SdkAssetSymbol,
-    grossMintUnits: bigint,
-    intent: PayoutIntent,
-  ): Promise<PayHumanResult> {
-    this.assertPayoutRequestOpen();
-    // A retry of a payout whose answer was lost gets that payout's link; nothing is split, spent or minted.
-    const replay = await this.settlePayoutIntent('cryptoslip_pay_human', intent);
-    if (replay) return this.deliverPayHumanReplay(replay);
-
-    let splitTxHash: Hex | undefined;
+  private async prepareFundingSplitOrPolicySpend(params: {
+    asset: SdkAssetSymbol;
+    grossMintUnits: bigint;
+    dedupPrefix: string;
+  }): Promise<{ splitTxHash?: Hex; policySpend?: EvaluateSpendInput }> {
     if (this.pendingTransition) {
       await this.reconcilePendingTransition().catch(() => {});
     }
 
-    // If operating from an active PocketSlip without an externally funded walletClient,
-    // split the required funding slice from the PocketSlip into operatorAddress first,
-    // then mint the recipient's slip via Circle TokenPaymasterV08 / batch executor.
     if (this.activeSlipId && this.activeClaimPrivateKey && !this.walletClient) {
       // Fail closed on cross-asset payouts so raw units of another token (e.g. cbBTC/ETH)
       // can never be priced against this.activeAsset (e.g. USDC) and bypass the USD budget.
-      if (asset !== this.activeAsset) {
+      if (params.asset !== this.activeAsset) {
         throw new PocketSlipError(
-          `Cross-asset human payout (${asset}) is blocked for a ${this.activeAsset} PocketSlip. Provision a ${asset} PocketSlip or configure an explicit walletClient.`,
+          `Cross-asset human payout (${params.asset}) is blocked for a ${this.activeAsset} PocketSlip. Provision a ${params.asset} PocketSlip or configure an explicit walletClient.`,
         );
       }
-      let targetNetToOperator = grossMintUnits;
-      if (asset === 'USDC' && this.activeAsset === 'USDC') {
+      let targetNetToOperator = params.grossMintUnits;
+      if (params.asset === 'USDC' && this.activeAsset === 'USDC') {
         let operatorUsdc: bigint | null = null;
         try {
           const rawBal = await this.publicClient.readContract({
@@ -2542,7 +3374,7 @@ export class PocketSlipVault {
         }
         if (operatorUsdc !== null && operatorUsdc < MIN_CIRCLE_PAYMASTER_USDC_UNITS) {
           const gasDeficit = MIN_CIRCLE_PAYMASTER_USDC_UNITS - operatorUsdc;
-          const candidateFunding = grossUpForExactNet(grossMintUnits + gasDeficit);
+          const candidateFunding = grossUpForExactNet(params.grossMintUnits + gasDeficit);
           const slipState = await readOnChainSlip({
             publicClient: this.publicClient,
             slipId: this.activeSlipId,
@@ -2555,7 +3387,7 @@ export class PocketSlipVault {
             estimateUsdMicro(candidateFunding, slipState.asset) <=
             this.policy.maxPerCallUsdMicro;
           if (slipState.amount >= candidateFunding && fitsWithoutDust && fitsPerCallCap) {
-            targetNetToOperator = grossMintUnits + gasDeficit;
+            targetNetToOperator = params.grossMintUnits + gasDeficit;
           }
         }
       }
@@ -2604,21 +3436,31 @@ export class PocketSlipVault {
         throw err;
       }
 
-      splitTxHash = splitRes.txHash;
+      const splitTxHash = splitRes.txHash;
       if (splitRes.changeAmount > 0n && splitRes.changeSlipId !== null && splitRes.newChangePrivateKey) {
+        this.removeTrackedSlips([parentSlipIdBeforeSplit], this.activeVault);
         this.activeSlipId = splitRes.changeSlipId.toString();
         this.activeClaimPrivateKey = splitRes.newChangePrivateKey;
         this.activeClaimSigner = splitRes.newChangeSigner;
+        this.upsertTrackedSlip({
+          slipId: this.activeSlipId,
+          vault: this.activeVault,
+          asset: this.activeAsset,
+          amountUnits: splitRes.changeAmount.toString(),
+          claimPrivateKey: splitRes.newChangePrivateKey,
+          claimSigner: splitRes.newChangeSigner,
+        });
         this.pendingTransition = undefined;
         this.syncStateToDisk();
+        await this.consolidateTrackedSlipsIfNeeded(this.activeAsset);
       } else if (splitRes.changeAmount === 0n) {
+        this.removeTrackedSlips([parentSlipIdBeforeSplit], this.activeVault);
         this.activeSlipId = null;
         this.activeClaimPrivateKey = undefined;
         this.activeClaimSigner = undefined;
         this.pendingTransition = undefined;
         this.syncStateToDisk();
       } else {
-        // Receipt timed out while changeAmount > 0n: reconcile on-chain, or keep pendingTransition intact!
         const healed = await this.reconcilePendingTransition(undefined, { preserveIfParentStillActive: true });
         if (!healed.promoted) {
           throw new PocketSlipError(
@@ -2628,14 +3470,35 @@ export class PocketSlipVault {
           );
         }
       }
-    } else {
-      // Wallet-funded path: enforce policy spend cap on the guarded operator signer
-      this.policy.authorizeAndRecordSpend({
-        amount: grossMintUnits,
-        asset,
-        dedupKey: `pay_human:${randomBytes(8).toString('hex')}:${grossMintUnits.toString()}`,
-      });
+      return { splitTxHash };
     }
+
+    const policySpend: EvaluateSpendInput = {
+      amount: params.grossMintUnits,
+      asset: params.asset,
+      dedupKey: `${params.dedupPrefix}:${randomBytes(8).toString('hex')}:${params.grossMintUnits.toString()}`,
+    };
+    this.policy.previewSpend(policySpend);
+    return { policySpend };
+  }
+
+  // The body of payHuman, run under the payout lock of the operator wallet.
+  private async payHumanExclusive(
+    input: PayHumanInput,
+    asset: SdkAssetSymbol,
+    grossMintUnits: bigint,
+    intent: PayoutIntent,
+  ): Promise<PayHumanResult> {
+    this.assertPayoutRequestOpen();
+    // A retry of a payout whose answer was lost gets that payout's link; nothing is split, spent or minted.
+    const replay = await this.settlePayoutIntent('cryptoslip_pay_human', intent);
+    if (replay) return this.deliverPayHumanReplay(replay);
+
+    const { splitTxHash, policySpend } = await this.prepareFundingSplitOrPolicySpend({
+      asset,
+      grossMintUnits,
+      dedupPrefix: 'pay_human',
+    });
 
     const { batchId, batchRes, entries } = await this.mintJournaledPayout({
       tool: 'cryptoslip_pay_human',
@@ -2652,6 +3515,7 @@ export class PocketSlipVault {
         },
       ],
       splitTxHash,
+      ...(policySpend ? { policySpend } : {}),
     });
 
     const minted = batchRes.mintedSlips[0];
@@ -2799,17 +3663,20 @@ export class PocketSlipVault {
     const replay = await this.settlePayoutIntent('cryptoslip_batch_payout', intent);
     if (replay) return this.deliverBatchPayoutReplay(replay, input.format, input.items);
 
-    // Enforce aggregate batch USD budget & rate limit BEFORE signing any permit
-    this.policy.authorizeAndRecordSpend({
+    // Enforce aggregate batch USD budget & rate limit BEFORE signing any permit,
+    // committing atomically alongside the pre-send payout journal write.
+    const policySpend: EvaluateSpendInput = {
       amount: totalUsdMicro,
       asset: 'USDC',
       dedupKey: `batch:${randomBytes(8).toString('hex')}:${normalizedItems.length}`,
-    });
+    };
+    this.policy.previewSpend(policySpend);
 
     const { batchId, batchRes, entries } = await this.mintJournaledPayout({
       tool: 'cryptoslip_batch_payout',
       intent,
       items: normalizedItems,
+      policySpend,
     });
 
     for (const m of batchRes.mintedSlips) {
@@ -2967,12 +3834,23 @@ export class PocketSlipVault {
     }
 
     if (res.changeAmount > 0n && res.changeSlipId !== null && res.newChangePrivateKey) {
+      this.removeTrackedSlips([parentSlipIdBeforeSplit], this.activeVault);
       this.activeSlipId = res.changeSlipId.toString();
       this.activeClaimPrivateKey = res.newChangePrivateKey;
       this.activeClaimSigner = res.newChangeSigner;
+      this.upsertTrackedSlip({
+        slipId: this.activeSlipId,
+        vault: this.activeVault,
+        asset: this.activeAsset,
+        amountUnits: res.changeAmount.toString(),
+        claimPrivateKey: res.newChangePrivateKey,
+        claimSigner: res.newChangeSigner,
+      });
       this.pendingTransition = undefined;
       this.syncStateToDisk();
+      await this.consolidateTrackedSlipsIfNeeded(this.activeAsset);
     } else if (res.changeAmount === 0n) {
+      this.removeTrackedSlips([parentSlipIdBeforeSplit], this.activeVault);
       this.activeSlipId = null;
       this.activeClaimPrivateKey = undefined;
       this.activeClaimSigner = undefined;
@@ -3084,7 +3962,11 @@ export class PocketSlipVault {
     slipId?: string;
     scanOnly?: boolean;
     minAgeSeconds?: number;
+    to?: string;
   }): Promise<Record<string, unknown>> {
+    if (input.to !== undefined && input.to.trim() !== '') {
+      this.resolveBeneficiaryDestination(input.to);
+    }
     await this.ensureBooted(
       input.scanOnly || this.walletClient ? undefined : 'cryptoslip_reclaim_unclaimed (the money goes back to the operator address)',
     );
@@ -3097,7 +3979,12 @@ export class PocketSlipVault {
     slipId?: string;
     scanOnly?: boolean;
     minAgeSeconds?: number;
+    to?: string;
   }): Promise<Record<string, unknown>> {
+    const destination = this.resolveBeneficiaryDestination(input.to);
+    const forwardBeneficiary =
+      destination.toLowerCase() !== this.operatorAddress.toLowerCase() ? destination : undefined;
+
     if (input.scanOnly || !input.slipId) {
       // Held payout slips are found by claim signer, also when their ids were never tracked (a payout that failed
       // or was cancelled after its send), so the scan is not limited to the tracked ids.
@@ -3134,6 +4021,7 @@ export class PocketSlipVault {
         slipId: target.slipId,
         vault: target.vault,
         ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+        ...(forwardBeneficiary ? { beneficiaryAddress: forwardBeneficiary } : {}),
         paymasterSignerKey: this.operatorPrivateKey,
         useCirclePaymaster: !this.walletClient,
         bundlerUrls: this.transportOverrides.bundlerUrls,
@@ -3141,24 +4029,29 @@ export class PocketSlipVault {
         mutex: this.mutex,
       });
 
+      const refundedIdStr = refunded.slipId.toString();
       this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
         (id) => id !== target.slipId.toString(),
       );
+      this.removeTrackedSlips([refundedIdStr], refunded.vault);
       this.forgetReclaimedPayout(target.slipId.toString(), target.vault);
+      this.markBountyReclaimed(refundedIdStr, refunded.vault);
       this.syncStateToDisk();
 
       return this.policy.redactOutput(
         {
           mode: 'reclaimed',
           txHash: refunded.txHash,
-          slipId: refunded.slipId.toString(),
+          ...(refunded.sweepTxHash ? { sweepTxHash: refunded.sweepTxHash } : {}),
+          slipId: refundedIdStr,
           vault: refunded.vault,
           asset: refunded.asset,
+          recipient: refunded.recipient ?? destination,
           refundedAmountUnits: refunded.refundedAmountUnits.toString(),
           feeUnits: '0',
           transportTier: refunded.transportTier,
         },
-        { allowedPublicHashFields: ['txHash'] },
+        { allowedPublicHashFields: ['txHash', 'sweepTxHash'] },
       );
     }
 
@@ -3167,6 +4060,7 @@ export class PocketSlipVault {
       slipId: input.slipId,
       vault: this.activeVault,
       ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+      ...(forwardBeneficiary ? { beneficiaryAddress: forwardBeneficiary } : {}),
       paymasterSignerKey: this.operatorPrivateKey,
       useCirclePaymaster: !this.walletClient,
       bundlerUrls: this.transportOverrides.bundlerUrls,
@@ -3174,25 +4068,65 @@ export class PocketSlipVault {
       mutex: this.mutex,
     });
 
+    const refundedIdStr = refunded.slipId.toString();
     this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
-      (id) => id !== refunded.slipId.toString(),
+      (id) => id !== refundedIdStr,
     );
-    this.forgetReclaimedPayout(refunded.slipId.toString(), refunded.vault);
+    this.removeTrackedSlips([refundedIdStr], refunded.vault);
+    this.forgetReclaimedPayout(refundedIdStr, refunded.vault);
+    this.markBountyReclaimed(refundedIdStr, refunded.vault);
     this.syncStateToDisk();
 
     return this.policy.redactOutput(
       {
         mode: 'reclaimed',
         txHash: refunded.txHash,
-        slipId: refunded.slipId.toString(),
+        ...(refunded.sweepTxHash ? { sweepTxHash: refunded.sweepTxHash } : {}),
+        slipId: refundedIdStr,
         vault: refunded.vault,
         asset: refunded.asset,
+        recipient: refunded.recipient ?? destination,
         refundedAmountUnits: refunded.refundedAmountUnits.toString(),
         feeUnits: '0',
         transportTier: refunded.transportTier,
       },
-      { allowedPublicHashFields: ['txHash'] },
+      { allowedPublicHashFields: ['txHash', 'sweepTxHash'] },
     );
+  }
+
+  private markBountyReclaimed(slipId: string, vault: VaultTag): void {
+    const settledAt = nowIso();
+    for (const bounty of this.pendingBounties) {
+      if (bounty.slipId === slipId && bounty.vault === vault && bounty.status === 'open') {
+        bounty.status = 'reclaimed';
+        bounty.settledAt = settledAt;
+      }
+    }
+  }
+
+  private refreshBountiesFromDisk(): void {
+    const onDisk = this.readPersistedState();
+    if (!onDisk?.pendingBounties) return;
+    if (!Array.isArray(onDisk.pendingBounties) || !onDisk.pendingBounties.every(isPendingBountyShape)) {
+      throw stateFileUnreadable(this.stateFilePath as string, 'its bounty journal (pendingBounties) is not in a known shape');
+    }
+    const existingIds = new Set(this.pendingBounties.map((b) => b.bountyId));
+    for (const b of onDisk.pendingBounties) {
+      this.knownBountyIds.add(b.bountyId);
+      if (!existingIds.has(b.bountyId)) {
+        this.pendingBounties.push({ ...b, claimSigner: getAddress(b.claimSigner) });
+      }
+    }
+  }
+
+  private formatPublicBountyVerificationUrls(slipId: string, vault: VaultTag): {
+    verificationUrl: string;
+    sovereignVerificationUrl: string;
+  } {
+    return {
+      verificationUrl: `https://slip.naraprotocol.io/?slipId=${encodeURIComponent(slipId)}&vault=${encodeURIComponent(vault)}`,
+      sovereignVerificationUrl: `https://cryptoslip.eth.limo/?slipId=${encodeURIComponent(slipId)}&vault=${encodeURIComponent(vault)}`,
+    };
   }
 
   /**
@@ -3202,11 +4136,8 @@ export class PocketSlipVault {
     to?: string;
     assets?: readonly AnyAssetSymbol[];
   }): Promise<Record<string, unknown>> {
+    const destination = this.resolveBeneficiaryDestination(input?.to);
     await this.ensureBooted(this.walletClient ? undefined : 'cryptoslip_withdraw_referrals (it is signed and paid for by the operator key)');
-
-    const destination = input?.to
-      ? this.policy.assertSafeDestination(input.to)
-      : this.operatorAddress;
 
     const res = await withdrawReferralCredits({
       publicClient: this.publicClient,
@@ -3238,5 +4169,446 @@ export class PocketSlipVault {
       },
       { allowedPublicHashFields: ['txHashes'] },
     );
+  }
+
+  /**
+   * Tool #8: `cryptoslip_create_claim_bounty` — Issues a revocable claim bounty slip on Base
+   * and returns ONLY a public `?slipId=<id>&vault=<v>` verification link (zero `#` secret in output).
+   */
+  async createClaimBounty(input: CreateClaimBountyInput): Promise<CreateClaimBountyResult> {
+    if (
+      input.idempotencyKey !== undefined &&
+      !PAYOUT_IDEMPOTENCY_KEY_PATTERN.test(input.idempotencyKey)
+    ) {
+      throw new PocketSlipError(
+        'INVALID_IDEMPOTENCY_KEY: idempotencyKey must be 1 to 64 characters of letters, digits, ".", "_", ":" and "-".',
+        'INVALID_IDEMPOTENCY_KEY',
+      );
+    }
+
+    await this.ensureBooted(
+      'cryptoslip_create_claim_bounty (its local claim secret must survive restarts in the state file)',
+    );
+
+    const asset = normalizeSdkAsset(input.asset ?? this.activeAsset ?? 'USDC');
+    const grossMintUnits = parseAmountUnits(input.amount, asset, input.amountIsAtomic);
+    const minUnits = minSlipAmount(asset, this.activeVault);
+    if (grossMintUnits < minUnits) {
+      throw new PocketSlipError(
+        `Amount ${grossMintUnits.toString()} raw ${asset} is below ${this.activeVault} minimum (${minUnits.toString()}).`,
+      );
+    }
+
+    return this.runPayoutExclusive(() =>
+      this.createClaimBountyExclusive(input, asset, grossMintUnits),
+    );
+  }
+
+  private async createClaimBountyExclusive(
+    input: CreateClaimBountyInput,
+    asset: SdkAssetSymbol,
+    grossMintUnits: bigint,
+  ): Promise<CreateClaimBountyResult> {
+    this.assertPayoutRequestOpen();
+    this.refreshBountiesFromDisk();
+
+    if (input.idempotencyKey) {
+      const existing = this.pendingBounties.find((b) => b.idempotencyKey === input.idempotencyKey);
+      if (existing) {
+        if (
+          existing.asset !== asset ||
+          existing.amountUnits !== grossMintUnits.toString() ||
+          (existing.taskRef ?? undefined) !== (input.taskRef ?? undefined)
+        ) {
+          throw new PocketSlipError(
+            'IDEMPOTENCY_KEY_REUSED: This idempotencyKey belongs to another claim bounty.',
+            'IDEMPOTENCY_KEY_REUSED',
+          );
+        }
+        const urls = this.formatPublicBountyVerificationUrls(existing.slipId, existing.vault);
+        return this.policy.redactOutput(
+          {
+            bountyId: existing.bountyId,
+            slipId: existing.slipId,
+            vault: existing.vault,
+            asset: existing.asset,
+            amountUnits: existing.amountUnits,
+            humanAmount: Number(formatUnits(BigInt(existing.amountUnits), decimalsForAsset(existing.asset))),
+            ...urls,
+            ...(existing.taskRef ? { taskRef: existing.taskRef } : {}),
+            ...(existing.reviewByUnix !== undefined ? { reviewByUnix: existing.reviewByUnix } : {}),
+            ...(existing.txHash ? { txHash: existing.txHash } : {}),
+            ...(existing.splitTxHash ? { splitTxHash: existing.splitTxHash } : {}),
+            status: existing.status,
+            replayed: true,
+            deliveryNotice:
+              'Replayed existing claim bounty. Secret stays in local state; call cryptoslip_settle_claim_bounty when ready.',
+          },
+          { allowedPublicHashFields: ['txHash', 'splitTxHash'] },
+        );
+      }
+    }
+
+    const { splitTxHash, policySpend } = await this.prepareFundingSplitOrPolicySpend({
+      asset,
+      grossMintUnits,
+      dedupPrefix: 'claim_bounty',
+    });
+
+    const signer = this.walletClient
+      ? fromViemWalletClient(this.walletClient as unknown as WalletClient)
+      : createSlipSignerFromKey(this.operatorPrivateKey);
+
+    const captured: { claimPrivateKey?: Hex } = {};
+    const batchRes = await this.customBatchExecutor({
+      publicClient: this.publicClient,
+      ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+      signer,
+      paymasterSignerKey: this.operatorPrivateKey,
+      useCirclePaymaster: !this.walletClient,
+      bundlerUrls: this.transportOverrides.bundlerUrls,
+      bundlerFetch: this.transportOverrides.bundlerFetch,
+      vault: this.activeVault,
+      items: [
+        {
+          amount: grossMintUnits,
+          asset,
+          noTakeBack: false,
+          grossUpForExitFee: false,
+          mode: 'open',
+          ...(input.note ? { note: input.note } : {}),
+          ...(input.taskRef ? { recipientRef: input.taskRef } : {}),
+        },
+      ],
+      onStatus: (message: string) => this.reportPayoutProgress(message),
+      onBeforeBroadcast: (prepared: PreparedBatchPayout) => {
+        captured.claimPrivateKey = prepared.slips[0]?.claimPrivateKey;
+        if (policySpend) {
+          this.commitPolicySpendWithJournal(policySpend);
+        }
+      },
+    });
+
+    const minted = batchRes.mintedSlips[0];
+    if (!minted) {
+      throw new PocketSlipError(
+        'CLAIM_BOUNTY_UNMATCHED: Mint transaction did not yield a confirmed slip record.',
+        'CLAIM_BOUNTY_UNMATCHED',
+      );
+    }
+
+    const secretKey = captured.claimPrivateKey ?? parseSlipUrl(minted.url)?.claimKey;
+    if (!secretKey) {
+      throw new PocketSlipError(
+        'CLAIM_BOUNTY_KEY_MISSING: Minted claim bounty secret could not be captured locally.',
+        'CLAIM_BOUNTY_KEY_MISSING',
+      );
+    }
+
+    const bounty: PocketSlipPendingBounty = {
+      bountyId: randomBytes(8).toString('hex'),
+      slipId: minted.slipId,
+      vault: minted.vault,
+      asset: minted.asset,
+      amountUnits: minted.grossAmountUnits,
+      claimPrivateKey: secretKey,
+      claimSigner: getAddress(minted.claimSigner),
+      url: minted.url,
+      sovereignUrl: minted.sovereignUrl,
+      ...(input.taskRef ? { taskRef: input.taskRef } : {}),
+      ...(input.reviewByUnix !== undefined ? { reviewByUnix: input.reviewByUnix } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      createdAt: nowIso(),
+      status: 'open',
+      txHash: minted.txHash,
+      ...(splitTxHash ? { splitTxHash } : {}),
+    };
+
+    this.pendingBounties.push(bounty);
+    this.knownBountyIds.add(bounty.bountyId);
+    if (!this.createdRevocableSlipIds.includes(bounty.slipId)) {
+      this.createdRevocableSlipIds.push(bounty.slipId);
+    }
+    const writeWarning = this.trySyncStateToDisk();
+    const urls = this.formatPublicBountyVerificationUrls(bounty.slipId, bounty.vault);
+
+    const out: CreateClaimBountyResult = {
+      bountyId: bounty.bountyId,
+      slipId: bounty.slipId,
+      vault: bounty.vault,
+      asset: bounty.asset,
+      amountUnits: bounty.amountUnits,
+      humanAmount: minted.humanAmount,
+      ...urls,
+      ...(bounty.taskRef ? { taskRef: bounty.taskRef } : {}),
+      ...(bounty.reviewByUnix !== undefined ? { reviewByUnix: bounty.reviewByUnix } : {}),
+      txHash: minted.txHash,
+      ...(splitTxHash ? { splitTxHash } : {}),
+      status: 'open',
+      deliveryNotice:
+        'Claim secret stays local in the MCP state file (zero secret returned). Share verificationUrl publicly and run cryptoslip_settle_claim_bounty to settle or reclaim.',
+      ...(writeWarning ? { warning: writeWarning } : {}),
+    };
+
+    return this.policy.redactOutput(out, {
+      allowedPublicHashFields: ['txHash', 'splitTxHash'],
+    });
+  }
+
+  /**
+   * Tool #9: `cryptoslip_settle_claim_bounty` — Settles a local claim bounty cleanly without exposing
+   * its `#` secret (`pay_address`), releases its private DM link on explicit request (`release_link`),
+   * or reclaims it at `0%` fee (`reclaim`, honoring `CRYPTOSLIP_BENEFICIARY_ADDRESS`).
+   */
+  async settleClaimBounty(input: SettleClaimBountyInput): Promise<SettleClaimBountyResult> {
+    const action = input.action ?? 'pay_address';
+    if (action === 'reclaim' && input.to !== undefined && input.to.trim() !== '') {
+      this.resolveBeneficiaryDestination(input.to);
+    }
+    if (action === 'release_link') {
+      this.policy.assertCanEmitOutboundSlipLink();
+    }
+    await this.ensureBooted('cryptoslip_settle_claim_bounty');
+
+    return this.runPayoutExclusive(() => this.settleClaimBountyExclusive(input, action));
+  }
+
+  private async settleClaimBountyExclusive(
+    input: SettleClaimBountyInput,
+    action: 'pay_address' | 'release_link' | 'reclaim',
+  ): Promise<SettleClaimBountyResult> {
+    this.refreshBountiesFromDisk();
+    const rawId = String(input.slipId || '').trim();
+    const colonIdx = rawId.indexOf(':');
+    const wantedVault = colonIdx > 0 ? rawId.slice(0, colonIdx) : undefined;
+    const wantedId = colonIdx > 0 ? rawId.slice(colonIdx + 1) : rawId;
+
+    const bounty = this.pendingBounties.find(
+      (b) => b.slipId === wantedId && (!wantedVault || b.vault === wantedVault),
+    );
+    if (!bounty) {
+      throw new PocketSlipError(
+        `BOUNTY_NOT_FOUND: No locally tracked claim bounty found for slip #${wantedId}.`,
+        'BOUNTY_NOT_FOUND',
+      );
+    }
+
+    if (bounty.status !== 'open') {
+      return this.policy.redactOutput(
+        {
+          bountyId: bounty.bountyId,
+          slipId: bounty.slipId,
+          vault: bounty.vault,
+          asset: bounty.asset,
+          action,
+          status: bounty.status,
+          ...(bounty.settledTo ? { recipient: bounty.settledTo } : {}),
+          ...(bounty.settlementTxHash ? { txHash: bounty.settlementTxHash } : {}),
+          alreadySettled: true,
+        },
+        { allowedPublicHashFields: ['txHash'] },
+      );
+    }
+
+    if (action === 'pay_address') {
+      if (!input.recipientAddress || !input.recipientAddress.trim()) {
+        throw new PocketSlipError(
+          'INVALID_DESTINATION: recipientAddress is required when action is "pay_address".',
+          'INVALID_DESTINATION',
+        );
+      }
+      const strictAddr = assertStrictEip55Address(input.recipientAddress.trim());
+      const checkedRecipient = this.policy.assertSafeDestination(strictAddr, this.operatorAddress);
+
+      const claimed = await claimSlip({
+        publicClient: this.publicClient,
+        slipId: bounty.slipId,
+        vault: bounty.vault,
+        claimSigner: createSlipSignerFromKey(bounty.claimPrivateKey),
+        recipient: checkedRecipient,
+        mode: 'agent',
+        allowHumanRelayInAgentMode: Boolean(this.transportOverrides.relayClient),
+        ...(this.walletClient
+          ? { walletClient: this.walletClient }
+          : { paymasterSignerKey: this.operatorPrivateKey }),
+        mutex: this.mutex,
+        ...this.transportOverrides,
+      });
+
+      bounty.status = 'settled';
+      bounty.settledTo = checkedRecipient;
+      bounty.settlementTxHash = claimed.txHash;
+      bounty.settledAt = nowIso();
+      this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
+        (id) => id !== bounty.slipId,
+      );
+      this.syncStateToDisk();
+
+      return this.policy.redactOutput(
+        {
+          bountyId: bounty.bountyId,
+          slipId: bounty.slipId,
+          vault: bounty.vault,
+          asset: bounty.asset,
+          action: 'pay_address',
+          status: 'settled',
+          recipient: checkedRecipient,
+          netAmountUnits: claimed.netAmountUnits.toString(),
+          txHash: claimed.txHash,
+          transportTier: claimed.transportTier,
+          deliveryNotice:
+            'Paid contributor directly on Base; local claim secret stayed off LLM context.',
+        },
+        { allowedPublicHashFields: ['txHash'] },
+      );
+    }
+
+    if (action === 'release_link') {
+      this.policy.assertCanEmitOutboundSlipLink();
+      bounty.status = 'settled';
+      bounty.settledAt = nowIso();
+      this.createdRevocableSlipIds = this.createdRevocableSlipIds.filter(
+        (id) => id !== bounty.slipId,
+      );
+      this.syncStateToDisk();
+
+      return this.policy.redactOutput(
+        {
+          bountyId: bounty.bountyId,
+          slipId: bounty.slipId,
+          vault: bounty.vault,
+          asset: bounty.asset,
+          action: 'release_link',
+          status: 'settled',
+          amountUnits: bounty.amountUnits,
+          outboundSlipUrl: bounty.url,
+          sovereignSlipUrl: bounty.sovereignUrl,
+          deliveryNotice:
+            'Deliver outboundSlipUrl strictly inside a private DM to the verified contributor.',
+        },
+        {
+          allowOutboundSlipLink: true,
+          outboundFields: ['outboundSlipUrl', 'sovereignSlipUrl'],
+        },
+      );
+    }
+
+    const reclaimed = await this.reclaimUnclaimedExclusive({
+      slipId: bounty.slipId,
+      to: input.to,
+    });
+    bounty.status = 'reclaimed';
+    bounty.settledAt = nowIso();
+    this.syncStateToDisk();
+
+    return {
+      bountyId: bounty.bountyId,
+      slipId: bounty.slipId,
+      vault: bounty.vault,
+      asset: bounty.asset,
+      action: 'reclaim',
+      status: 'reclaimed',
+      ...(typeof reclaimed.recipient === 'string' ? { recipient: reclaimed.recipient as Address } : {}),
+      ...(typeof reclaimed.refundedAmountUnits === 'string'
+        ? { refundedAmountUnits: reclaimed.refundedAmountUnits }
+        : {}),
+      ...(typeof reclaimed.feeUnits === 'string' ? { feeUnits: reclaimed.feeUnits } : {}),
+      ...(typeof reclaimed.txHash === 'string' ? { txHash: reclaimed.txHash as Hex } : {}),
+      ...(typeof reclaimed.sweepTxHash === 'string'
+        ? { sweepTxHash: reclaimed.sweepTxHash as Hex }
+        : {}),
+      ...(typeof reclaimed.transportTier === 'string'
+        ? { transportTier: reclaimed.transportTier }
+        : {}),
+    };
+  }
+
+  /**
+   * Tool #10: `cryptoslip_compound_referrals` — Converts accumulated `referralCredits` directly
+   * into active tracked PocketSlip UTXO(s) at `0%` fee (`claimReferralAsSlip`) without leaving the protocol.
+   */
+  async compoundReferrals(input?: {
+    assets?: readonly AnyAssetSymbol[];
+  }): Promise<CompoundReferralsResult> {
+    this.assertKeyWillSurvive(
+      'cryptoslip_compound_referrals (new slip keys must survive restarts in the state file)',
+    );
+    await this.ensureBooted('cryptoslip_compound_referrals');
+
+    return this.runPayoutExclusive(async () => {
+      // Respect BoundedAgentPolicy per-minute rate limit even for internal compounding.
+      this.policy.authorizeAndRecordSpend({
+        amount: 0n,
+        asset: this.activeAsset,
+        recipient: this.operatorAddress,
+        allowInternalRecipient: this.operatorAddress,
+      });
+
+      const res = await claimReferralAsSlip({
+        publicClient: this.publicClient,
+        referrer: this.operatorAddress,
+        assets: input?.assets ?? ['USDC', 'cbBTC', 'ETH', 'NARA'],
+        vault: this.activeVault,
+        ...(this.walletClient ? { walletClient: this.walletClient } : {}),
+        paymasterSignerKey: this.operatorPrivateKey,
+        useCirclePaymaster: !this.walletClient,
+        bundlerUrls: this.transportOverrides.bundlerUrls,
+        bundlerFetch: this.transportOverrides.bundlerFetch,
+      });
+
+      const affectedAssets = new Set<SdkAssetSymbol>();
+      for (const created of res.createdSlips) {
+        const slipIdStr = created.slipId.toString();
+        this.upsertTrackedSlip({
+          slipId: slipIdStr,
+          vault: created.vault,
+          asset: created.asset,
+          amountUnits: created.amount.toString(),
+          claimPrivateKey: created.claimPrivateKey,
+          claimSigner: created.claimSigner,
+        });
+        affectedAssets.add(created.asset);
+        if (!this.activeSlipId) {
+          this.activeSlipId = slipIdStr;
+          this.activeVault = created.vault;
+          this.activeAsset = created.asset;
+          this.activeClaimPrivateKey = created.claimPrivateKey;
+          this.activeClaimSigner = created.claimSigner;
+        }
+      }
+
+      const writeWarning = this.trySyncStateToDisk();
+      const consolidatedByAsset: Partial<Record<SdkAssetSymbol, boolean>> = {};
+      for (const asset of affectedAssets) {
+        const c = await this.consolidateTrackedSlipsIfNeeded(asset);
+        consolidatedByAsset[asset] = c.consolidated;
+      }
+
+      const skippedOut: Partial<Record<SdkAssetSymbol, string>> = {};
+      for (const [k, v] of Object.entries(res.skippedBelowMinimumByAsset)) {
+        if (v !== undefined) skippedOut[k as SdkAssetSymbol] = v.toString();
+      }
+
+      return this.policy.redactOutput(
+        {
+          vault: res.vault,
+          referrer: res.referrer,
+          compoundedSlips: res.createdSlips.map((s) => ({
+            slipId: s.slipId.toString(),
+            asset: s.asset,
+            amountUnits: s.amount.toString(),
+            claimSigner: s.claimSigner,
+            ...(s.txHash ? { txHash: s.txHash } : {}),
+          })),
+          skippedBelowMinimumByAsset: skippedOut,
+          txHashes: res.txHashes,
+          consolidatedByAsset,
+          autoConsolidateDisabled: this.disableAutoConsolidate,
+          activeSlipCount: this.trackedSlips.length > 0 ? this.trackedSlips.length : this.activeSlipId ? 1 : 0,
+          ...(writeWarning ? { warning: writeWarning } : {}),
+        },
+        { allowedPublicHashFields: ['txHashes'] },
+      );
+    });
   }
 }

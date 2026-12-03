@@ -83,6 +83,21 @@ export const PUBLIC_BASE_BUNDLERS = [
   'https://api.candide.dev/public/v3/8453',
 ] as const;
 
+export const ETHEREUM_L1_CHAIN_ID = 1;
+
+export const BASE_L1_OPTIMISM_PORTAL_ADDRESS =
+  '0x49048044D57e1C92A77f79988d21Fa8fAF74E97e' as const;
+
+export const DEFAULT_L1_RPC_URLS = [
+  'https://ethereum-rpc.publicnode.com',
+  'https://eth.llamarpc.com',
+  'https://1rpc.io/eth',
+] as const;
+
+export const DEFAULT_L1_FORCED_GAS_LIMIT = 350_000n;
+
+export const DEFAULT_L1_FORCED_DEADLINE_SECONDS = 14 * 24 * 60 * 60;
+
 // ============================================================================
 // Vault Registry & Helpers
 // ============================================================================

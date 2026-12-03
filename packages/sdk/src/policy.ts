@@ -10,7 +10,7 @@ import {
   type Hex,
 } from 'viem';
 import { BLOCKED_PAYMENT_TARGETS } from './constants.js';
-import { CLAIM_SECRET_TEXT_FORMS, containsClaimSecretText } from './link.js';
+import { CLAIM_SECRET_TEXT_FORMS, containsClaimSecretText, redactClaimSecretText } from './link.js';
 
 export { BLOCKED_PAYMENT_TARGETS } from './constants.js';
 
@@ -684,6 +684,23 @@ export function redactSecretsFromToolOutput<T>(
   return visit(value) as T;
 }
 
+export interface SerializedSpendRecord {
+  readonly id: string;
+  readonly timestampMs: number;
+  readonly usdMicro: string;
+  readonly dedupKey?: string;
+}
+
+export interface PolicySpendLedgerStore {
+  readSpends(): readonly SerializedSpendRecord[];
+  withExclusiveSpends<T>(
+    fn: (records: readonly SerializedSpendRecord[]) => {
+      result: T;
+      nextRecords?: readonly SerializedSpendRecord[];
+    },
+  ): T;
+}
+
 export interface BoundedAgentPolicyConfig {
   /** Maximum USD-equivalent per spend (6 decimals). Defaults to `500_000n` ($0.50). */
   maxPerCallUsdMicro?: bigint;
@@ -709,9 +726,12 @@ export interface BoundedAgentPolicyConfig {
   allowRawMessageSigning?: boolean;
   /** Injectable clock for deterministic sliding-window tests. */
   nowMs?: () => number;
+  /** Optional lock-backed spend ledger persistence store for multi-process 24h cap enforcement. */
+  spendLedgerStore?: PolicySpendLedgerStore;
 }
 
 export interface SpendRecord {
+  id?: string;
   timestampMs: number;
   usdMicro: bigint;
   dedupKey?: string;
@@ -760,6 +780,8 @@ export class BoundedAgentPolicy {
   private readonly assetPricesUsdMicro?: Partial<Record<PolicyAssetSymbol, bigint>>;
   private readonly nowMs: () => number;
   private spends: SpendRecord[] = [];
+  private spendLedgerStore?: PolicySpendLedgerStore;
+  private spendSeq = 0;
 
   constructor(config: BoundedAgentPolicyConfig = {}) {
     this.maxPerCallUsdMicro = config.maxPerCallUsdMicro ?? 500_000n;
@@ -772,6 +794,7 @@ export class BoundedAgentPolicy {
     this.extraBlockedAddresses = config.extraBlockedAddresses ?? [];
     this.assetPricesUsdMicro = config.assetPricesUsdMicro;
     this.nowMs = config.nowMs ?? (() => Date.now());
+    this.spendLedgerStore = config.spendLedgerStore;
 
     if (this.maxPerCallUsdMicro <= 0n) {
       throw new PolicyViolationError('SPEND_CAP_EXCEEDED', 'maxPerCallUsdMicro must be positive.');
@@ -842,7 +865,10 @@ export class BoundedAgentPolicy {
       try {
         parsed = new URL(trimmed);
       } catch {
-        throw new PolicyViolationError('DOMAIN_NOT_ALLOWLISTED', `Invalid URL: ${trimmed}`);
+        throw new PolicyViolationError(
+          'DOMAIN_NOT_ALLOWLISTED',
+          `Invalid URL: ${redactClaimSecretText(trimmed)}`,
+        );
       }
       protocol = parsed.protocol;
       hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
@@ -891,11 +917,136 @@ export class BoundedAgentPolicy {
     }
   }
 
+  private nextSpendId(now: number): string {
+    this.spendSeq += 1;
+    const rand = Math.floor(Math.random() * 0xffffffff)
+      .toString(16)
+      .padStart(8, '0');
+    return `${now}-${this.spendSeq}-${rand}`;
+  }
+
+  private deserializeSpends(raw: readonly SerializedSpendRecord[], now: number): SpendRecord[] {
+    const cutoff = now - ONE_DAY_MS;
+    const out: SpendRecord[] = [];
+    for (const item of raw) {
+      if (
+        !item ||
+        typeof item.timestampMs !== 'number' ||
+        !Number.isFinite(item.timestampMs) ||
+        item.timestampMs <= cutoff ||
+        typeof item.usdMicro !== 'string' ||
+        !/^\d+$/.test(item.usdMicro)
+      ) {
+        continue;
+      }
+      out.push({
+        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+        timestampMs: item.timestampMs,
+        usdMicro: BigInt(item.usdMicro),
+        ...(typeof item.dedupKey === 'string' && item.dedupKey ? { dedupKey: item.dedupKey } : {}),
+      });
+    }
+    return out;
+  }
+
+  private mergeSpends(
+    primary: readonly SpendRecord[],
+    secondary: readonly SpendRecord[],
+    now: number,
+  ): SpendRecord[] {
+    const cutoff = now - ONE_DAY_MS;
+    const seen = new Set<string>();
+    const merged: SpendRecord[] = [];
+    const appendAll = (list: readonly SpendRecord[]) => {
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i]!;
+        if (s.timestampMs <= cutoff) continue;
+        const key = s.id
+          ? `id:${s.id}`
+          : `anon:${s.timestampMs}:${s.usdMicro.toString()}:${s.dedupKey ?? ''}:${i}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(s);
+      }
+    };
+    appendAll(primary);
+    appendAll(secondary);
+    merged.sort((a, b) => a.timestampMs - b.timestampMs);
+    return merged;
+  }
+
+  private serializeSpends(records: readonly SpendRecord[], now: number): SerializedSpendRecord[] {
+    const cutoff = now - ONE_DAY_MS;
+    return records
+      .filter((s) => s.timestampMs > cutoff)
+      .map((s) => ({
+        id: s.id ?? this.nextSpendId(s.timestampMs),
+        timestampMs: s.timestampMs,
+        usdMicro: s.usdMicro.toString(),
+        ...(s.dedupKey ? { dedupKey: s.dedupKey } : {}),
+      }));
+  }
+
+  private evaluateAndAppendSpend(
+    history: SpendRecord[],
+    now: number,
+    usdMicro: bigint,
+    dedupKey?: string,
+  ): { duplicated: boolean; updated: SpendRecord[] } {
+    const cutoff = now - ONE_DAY_MS;
+    const pruned = history.filter((s) => s.timestampMs > cutoff);
+    if (dedupKey) {
+      const recentDuplicate = pruned.find(
+        (s) => s.dedupKey === dedupKey && now - s.timestampMs <= DEDUP_WINDOW_MS,
+      );
+      if (recentDuplicate) {
+        return { duplicated: true, updated: pruned };
+      }
+    }
+
+    const minuteCutoff = now - ONE_MINUTE_MS;
+    const spendsLastMinute = pruned.filter((s) => s.timestampMs > minuteCutoff).length;
+    if (spendsLastMinute >= this.maxSpendsPerMinute) {
+      throw new PolicyViolationError(
+        'RATE_LIMIT_EXCEEDED',
+        `Rate limit exceeded: ${spendsLastMinute}/${this.maxSpendsPerMinute} spends in the last 60 seconds.`,
+      );
+    }
+
+    const spentToday = pruned.reduce((acc, s) => acc + s.usdMicro, 0n);
+    if (spentToday + usdMicro > this.maxDailyUsdMicro) {
+      throw new PolicyViolationError(
+        'DAILY_CAP_EXCEEDED',
+        `Daily budget exceeded: $${formatMicroUsd(spentToday + usdMicro)} > $${formatMicroUsd(this.maxDailyUsdMicro)}.`,
+      );
+    }
+
+    const nextRecord: SpendRecord = {
+      id: this.nextSpendId(now),
+      timestampMs: now,
+      usdMicro,
+      dedupKey,
+    };
+    return { duplicated: false, updated: [...pruned, nextRecord] };
+  }
+
   /**
-   * Validates destination, domain, per-call cap, sliding 60s rate limit, and rolling 24h cap,
-   * then atomically records the spend if all checks pass.
+   * Attaches or replaces the lock-backed multi-process spend ledger store and hydrates in-memory
+   * history from disk when available.
    */
-  authorizeAndRecordSpend(input: EvaluateSpendInput): { usdMicro: bigint } {
+  attachSpendLedgerStore(store: PolicySpendLedgerStore | undefined): void {
+    this.spendLedgerStore = store;
+    if (!store) return;
+    try {
+      const now = this.nowMs();
+      const diskSpends = this.deserializeSpends(store.readSpends(), now);
+      this.spends = this.mergeSpends(diskSpends, this.spends, now);
+    } catch {
+      // Leave in-memory state untouched if disk read fails before an authorized spend.
+    }
+  }
+
+  private validateSpendConstraints(input: EvaluateSpendInput): { usdMicro: bigint } {
     if (input.recipient !== undefined) {
       const isInternalHop =
         input.allowInternalRecipient &&
@@ -940,42 +1091,52 @@ export class BoundedAgentPolicy {
         `Spend ($${formatMicroUsd(usdMicro)}) exceeds maxPerCallUsdMicro ($${formatMicroUsd(this.maxPerCallUsdMicro)}).`,
       );
     }
+    return { usdMicro };
+  }
+
+  /**
+   * Read-only pre-flight check equivalent to `authorizeAndRecordSpend` without mutating
+   * memory or writing to disk.
+   */
+  previewSpend(input: EvaluateSpendInput): { usdMicro: bigint } {
+    const { usdMicro } = this.validateSpendConstraints(input);
+    const now = this.nowMs();
+    const diskSpends = this.spendLedgerStore
+      ? this.deserializeSpends(this.spendLedgerStore.readSpends(), now)
+      : [];
+    const combined = this.mergeSpends(diskSpends, this.spends, now);
+    this.evaluateAndAppendSpend(combined, now, usdMicro, input.dedupKey);
+    return { usdMicro };
+  }
+
+  /**
+   * Validates destination, domain, per-call cap, sliding 60s rate limit, and rolling 24h cap,
+   * then atomically records the spend if all checks pass.
+   */
+  authorizeAndRecordSpend(input: EvaluateSpendInput): { usdMicro: bigint } {
+    const { usdMicro } = this.validateSpendConstraints(input);
 
     const now = this.nowMs();
-    this.pruneHistory(now);
-
-    if (input.dedupKey) {
-      const recentDuplicate = this.spends.find(
-        (s) => s.dedupKey === input.dedupKey && now - s.timestampMs <= DEDUP_WINDOW_MS,
-      );
-      if (recentDuplicate) {
-        return { usdMicro };
-      }
+    if (this.spendLedgerStore) {
+      return this.spendLedgerStore.withExclusiveSpends((rawDisk) => {
+        const diskSpends = this.deserializeSpends(rawDisk, now);
+        const combined = this.mergeSpends(diskSpends, this.spends, now);
+        const { duplicated, updated } = this.evaluateAndAppendSpend(
+          combined,
+          now,
+          usdMicro,
+          input.dedupKey,
+        );
+        this.spends = updated;
+        return {
+          result: { usdMicro },
+          ...(duplicated ? {} : { nextRecords: this.serializeSpends(updated, now) }),
+        };
+      });
     }
 
-    const minuteCutoff = now - ONE_MINUTE_MS;
-    const spendsLastMinute = this.spends.filter((s) => s.timestampMs > minuteCutoff).length;
-    if (spendsLastMinute >= this.maxSpendsPerMinute) {
-      throw new PolicyViolationError(
-        'RATE_LIMIT_EXCEEDED',
-        `Rate limit exceeded: ${spendsLastMinute}/${this.maxSpendsPerMinute} spends in the last 60 seconds.`,
-      );
-    }
-
-    const spentToday = this.spends.reduce((acc, s) => acc + s.usdMicro, 0n);
-    if (spentToday + usdMicro > this.maxDailyUsdMicro) {
-      throw new PolicyViolationError(
-        'DAILY_CAP_EXCEEDED',
-        `Daily budget exceeded: $${formatMicroUsd(spentToday + usdMicro)} > $${formatMicroUsd(this.maxDailyUsdMicro)}.`,
-      );
-    }
-
-    this.spends.push({
-      timestampMs: now,
-      usdMicro,
-      dedupKey: input.dedupKey,
-    });
-
+    const { updated } = this.evaluateAndAppendSpend(this.spends, now, usdMicro, input.dedupKey);
+    this.spends = updated;
     return { usdMicro };
   }
 
@@ -989,9 +1150,19 @@ export class BoundedAgentPolicy {
   getSnapshot(): PolicySnapshot {
     const now = this.nowMs();
     this.pruneHistory(now);
+    let viewSpends = this.spends;
+    if (this.spendLedgerStore) {
+      try {
+        const diskSpends = this.deserializeSpends(this.spendLedgerStore.readSpends(), now);
+        viewSpends = this.mergeSpends(diskSpends, this.spends, now);
+        this.spends = viewSpends;
+      } catch {
+        // Fallback to in-memory snapshot if ledger store is temporarily unavailable.
+      }
+    }
     const minuteCutoff = now - ONE_MINUTE_MS;
-    const spendsInLastMinute = this.spends.filter((s) => s.timestampMs > minuteCutoff).length;
-    const spentDaily = this.spends.reduce((acc, s) => acc + s.usdMicro, 0n);
+    const spendsInLastMinute = viewSpends.filter((s) => s.timestampMs > minuteCutoff).length;
+    const spentDaily = viewSpends.reduce((acc, s) => acc + s.usdMicro, 0n);
     const remaining =
       this.maxDailyUsdMicro > spentDaily ? this.maxDailyUsdMicro - spentDaily : 0n;
 
@@ -1104,6 +1275,8 @@ function inspectAndAuthorizeTypedData(
       assertSafeDestination(newClaimSigner, { ownAddress: signerAddress });
       if (!keepEscrowed) {
         policy.assertSafeDestination(newHolder, signerAddress);
+      } else if (newHolder !== '' && newHolder.toLowerCase() !== zeroAddress) {
+        assertSafeDestination(newHolder, { ownAddress: signerAddress });
       }
       return;
     }

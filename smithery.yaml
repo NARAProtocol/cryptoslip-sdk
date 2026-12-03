@@ -7,24 +7,32 @@ startCommand:
       cryptoslipUrl:
         type: string
         description: "Bounded CryptoSLIP # fragment URL (rotated on boot via 0%-fee Keep on Base 8453)"
+      beneficiaryAddress:
+        type: string
+        description: "Optional pinned cold Base destination address for 0%-fee reclaim and referral withdrawals"
+      disableAutoConsolidate:
+        type: string
+        description: "Optional 1/true flag to skip automatic consolidation when 8+ same-asset slips accumulate"
       maxPerCallUsd:
         type: string
-        default: "1.00"
+        default: "0.50"
         description: "Maximum per-call spend ceiling in USD (BoundedAgentPolicy)"
       maxDailyUsd:
         type: string
-        default: "10.00"
-        description: "Maximum rolling 24h spend ceiling in USD"
+        default: "5.00"
+        description: "Maximum rolling 24h multi-process spend ceiling in USD"
       maxSpendsPerMin:
         type: string
-        default: "5"
+        default: "3"
         description: "Maximum spend operations per rolling 60-second window"
   commandFunction: |-
     (config) => ({
       command: 'npx',
-      args: ['-y', '@cryptoslip/mcp'],
+      args: ['-y', '@cryptoslip/mcp@1.1.0'],
       env: {
         ...(config.cryptoslipUrl ? { CRYPTOSLIP_URL: config.cryptoslipUrl } : {}),
+        ...(config.beneficiaryAddress ? { CRYPTOSLIP_BENEFICIARY_ADDRESS: config.beneficiaryAddress } : {}),
+        ...(config.disableAutoConsolidate ? { CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE: String(config.disableAutoConsolidate) } : {}),
         ...(config.maxPerCallUsd ? { CRYPTOSLIP_MAX_PER_CALL_USD: String(config.maxPerCallUsd) } : {}),
         ...(config.maxDailyUsd ? { CRYPTOSLIP_MAX_DAILY_USD: String(config.maxDailyUsd) } : {}),
         ...(config.maxSpendsPerMin ? { CRYPTOSLIP_MAX_SPENDS_PER_MIN: String(config.maxSpendsPerMin) } : {})

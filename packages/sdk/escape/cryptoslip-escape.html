@@ -1,0 +1,1384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https:; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>CryptoSLIP Offline Exit Tool</title>
+<style>
+:root{--bg:#061210;--card:#0c1f1b;--line:rgba(255,255,255,.11);--ink:#f2faf7;--muted:#a9c4bc;--mint:#10b981;--warn:#f59e0b;--err:#fb7185}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(circle at top,#0d2a23 0%,var(--bg) 58%);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px 14px 44px}
+main{max-width:680px;margin:0 auto;display:grid;gap:14px}
+section,details.tech{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
+h1{margin:0 0 8px;font-size:24px;line-height:1.2}
+h2{margin:0 0 10px;font-size:18px;line-height:1.3}
+p{margin:0 0 10px;color:var(--muted)}
+label{display:block;font-weight:600;margin:12px 0 6px;color:var(--ink)}
+input,select,textarea,button{font:inherit;border-radius:12px}
+input,select,textarea{width:100%;min-height:48px;padding:11px 13px;background:#071512;color:var(--ink);border:1px solid var(--line)}
+textarea{min-height:92px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;resize:vertical}
+button{min-height:48px;padding:12px 16px;border:0;background:var(--mint);color:#042018;font-weight:700;cursor:pointer}
+button.sec{background:rgba(255,255,255,.08);color:var(--ink);border:1px solid var(--line)}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.row>*{flex:1 1 200px}
+.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:8px}
+.tabs button{font-size:15px;padding:10px 8px}
+.tabs button[aria-pressed="false"]{background:rgba(255,255,255,.06);color:var(--muted);border:1px solid var(--line)}
+.note{padding:12px 14px;border-radius:12px;background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);color:var(--ink);margin-top:10px}
+.warn{background:rgba(245,158,11,.1);border-color:rgba(245,158,11,.35)}
+.err{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.4);color:#ffd5dc}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all}
+.hide{display:none}
+details summary{cursor:pointer;font-weight:600;color:var(--ink);min-height:44px;display:flex;align-items:center}
+@media(max-width:480px){.tabs{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<section>
+<h1>CryptoSLIP Offline Exit Tool</h1>
+<p>Claim a slip directly from Base or via Ethereum L1 without CryptoSLIP servers. Opens from any saved HTML file, stays offline until you choose to read or broadcast, and uses zero external scripts.</p>
+<div class="note warn">Never paste a secret key or slip link on an untrusted computer. Everything stays in memory on this page until closed.</div>
+</section>
+
+<section>
+<h2>1. Choose exit path</h2>
+<div class="tabs" role="group" aria-label="Exit path">
+<button type="button" id="m-direct" aria-pressed="true">Direct RPC</button>
+<button type="button" id="m-carrier" aria-pressed="false">Carrier split</button>
+<button type="button" id="m-l1" aria-pressed="false">Ethereum L1 exit</button>
+</div>
+<p id="mode-desc" style="margin-top:10px">Sign and submit straight to Base using your own small ETH balance for network fee.</p>
+
+<label for="slip-link">Slip link or compact code payload (optional if entered below)</label>
+<textarea id="slip-link" placeholder="Paste https://... link or slip payload"></textarea>
+
+<div class="row">
+<div>
+<label for="vault-sel">Slip version</label>
+<select id="vault-sel">
+<option value="v33" selected>v33 (current)</option>
+<option value="v32">v32</option>
+<option value="v3">v3</option>
+<option value="v2">v2</option>
+</select>
+</div>
+<div>
+<label for="slip-id">Slip number</label>
+<input id="slip-id" type="text" inputmode="numeric" placeholder="e.g. 123">
+</div>
+</div>
+
+<label for="dest-addr">Destination wallet address</label>
+<input id="dest-addr" type="text" placeholder="Destination wallet address">
+
+<div class="row">
+<div>
+<label for="claim-code">12-character claim code (if code slip)</label>
+<input id="claim-code" type="text" placeholder="XXXX-XXXX-XXXX">
+</div>
+<div>
+<label for="code-salt">Code salt (32 hex, auto from link)</label>
+<input id="code-salt" type="text" placeholder="Filled from slip link">
+</div>
+</div>
+
+<label for="claim-key">Direct claim or recovery key (optional override)</label>
+<input id="claim-key" type="password" autocomplete="off" spellcheck="false" placeholder="64 hexadecimal characters">
+
+<details style="margin-top:10px">
+<summary>Or rebuild recovery key / generate 2-of-3 backup parts</summary>
+<label for="shares-in">Paste any 2 CS23 backup parts to rebuild key</label>
+<textarea id="shares-in" placeholder="Paste Part 1 and Part 2 or Part 3"></textarea>
+<label for="extra-entropy">Extra random text (optional, mixed into key or split randomness)</label>
+<input id="extra-entropy" type="text" autocomplete="off" spellcheck="false" placeholder="Optional dice rolls, words, or coin flips">
+<div class="row">
+<button type="button" id="combine-shares" class="sec">Rebuild key into field above</button>
+<button type="button" id="gen-key-btn" class="sec">Generate fresh key</button>
+<button type="button" id="split-key-btn" class="sec">Split key into 3 backup parts</button>
+</div>
+<textarea id="split-out" readonly class="mono hide" style="margin-top:10px"></textarea>
+<div id="share-msg" class="note hide"></div>
+</details>
+
+<details style="margin-top:10px">
+<summary>Advanced network, contract &amp; privacy options (optional)</summary>
+<div class="row">
+<div>
+<label for="custom-chain-id">Custom chain number (optional)</label>
+<input id="custom-chain-id" type="text" inputmode="numeric" placeholder="Leave blank for Base default">
+</div>
+<div>
+<label for="custom-vault-addr">Custom vault address (optional)</label>
+<input id="custom-vault-addr" type="text" placeholder="Leave blank for default vault">
+</div>
+<div>
+<label for="custom-domain-ver">Signature version (optional)</label>
+<select id="custom-domain-ver">
+<option value="" selected>Auto from vault version</option>
+<option value="3">3</option>
+<option value="2">2</option>
+</select>
+</div>
+</div>
+<label style="display:flex;align-items:center;gap:10px;font-weight:500;cursor:pointer;min-height:48px">
+<input id="suppress-ref" type="checkbox" style="width:20px;min-height:20px;flex:0 0 auto">
+<span>Skip public referrer attribution when moving between my own wallets</span>
+</label>
+</details>
+</section>
+
+<section id="carrier-box" class="hide">
+<h2>Carrier split settings (for empty wallets)</h2>
+<p>Pay a helper carrier wallet directly out of the slip in one transaction so an empty wallet needs zero ETH and zero existing funds.</p>
+<div class="row">
+<div>
+<label for="carrier-addr">Carrier wallet address</label>
+<input id="carrier-addr" type="text" placeholder="Carrier address">
+</div>
+<div>
+<label for="asset-sel">Slip asset</label>
+<select id="asset-sel">
+<option value="USDC" selected>USDC</option>
+<option value="ETH">ETH</option>
+<option value="cbBTC">cbBTC</option>
+<option value="NARA">NARA</option>
+</select>
+</div>
+</div>
+<div class="row">
+<div>
+<label for="slip-amount">Gross slip amount (atomic units)</label>
+<input id="slip-amount" type="text" inputmode="numeric" placeholder="e.g. 5000000 for 5 USDC">
+</div>
+<div>
+<label for="carrier-fee">Carrier split amount (atomic units)</label>
+<input id="carrier-fee" type="text" inputmode="numeric" placeholder="e.g. 100000 for 0.10 USDC">
+</div>
+</div>
+</section>
+
+<section>
+<h2>2. Sign offline or broadcast</h2>
+<div class="row">
+<div>
+<label for="rpc-url">JSON-RPC URL (Base, or Ethereum L1)</label>
+<input id="rpc-url" type="url" value="">
+</div>
+<div>
+<label for="slip-nonce">Slip sequence number (auto-read if blank)</label>
+<input id="slip-nonce" type="text" inputmode="numeric" placeholder="Auto-read from RPC">
+</div>
+</div>
+
+<div class="row">
+<div>
+<label for="gas-key">Gas payer private key (only needed to sign raw tx)</label>
+<input id="gas-key" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank for unsigned calldata only">
+</div>
+<div>
+<label for="tx-nonce">Sender tx count + gas fees (auto from RPC if blank)</label>
+<input id="tx-nonce" type="text" inputmode="numeric" placeholder="Auto (or nonce, max fee gwei, priority gwei)">
+</div>
+</div>
+
+<div class="row">
+<button type="button" id="read-btn" class="sec">Read slip from RPC</button>
+<button type="button" id="sign-btn">Sign transaction offline</button>
+<button type="button" id="send-btn" class="sec">Sign and broadcast</button>
+<button type="button" id="wipe-btn" class="sec">Clear secrets</button>
+</div>
+<div id="status-box" class="note hide"></div>
+<div id="out-wrap" class="hide">
+<label for="out-to">Target contract</label>
+<input id="out-to" type="text" readonly class="mono">
+<label for="out-data">Signed calldata</label>
+<textarea id="out-data" readonly class="mono"></textarea>
+<div id="raw-wrap" class="hide">
+<label for="out-raw">Signed raw transaction</label>
+<textarea id="out-raw" readonly class="mono"></textarea>
+</div>
+<label for="out-packet">Signed transfer packet (move to online device)</label>
+<textarea id="out-packet" readonly class="mono"></textarea>
+</div>
+</section>
+
+<section>
+<h2>3. Broadcast signed packet (online device)</h2>
+<p>Paste a signed transfer packet exported from an offline device. If it already holds a signed raw transaction, no private keys are needed here.</p>
+<label for="packet-in">Signed transfer packet</label>
+<textarea id="packet-in" placeholder="Paste exported signed packet here"></textarea>
+<div class="row">
+<button type="button" id="send-packet-btn">Broadcast signed packet</button>
+</div>
+<div id="packet-status" class="note hide"></div>
+</section>
+
+<details style="margin-top:10px">
+<summary>4. Compact SMS or LoRa packet (CS1)</summary>
+<p>Create or decode ultra-compact single-message transfer payloads using direct claim or carrier split.</p>
+<div class="row">
+<div>
+<label for="cs1-mode">Compact mode</label>
+<select id="cs1-mode">
+<option value="direct" selected>Direct claim (130 chars)</option>
+<option value="split-bps">Carrier split bps (133 chars)</option>
+<option value="split-exact">Carrier split exact (137 chars)</option>
+</select>
+</div>
+<div>
+<label for="cs1-bps">Carrier fee bps (optional)</label>
+<input id="cs1-bps" type="text" inputmode="numeric" placeholder="e.g. 100">
+</div>
+<div>
+<label for="cs1-exact">Exact carrier fee (atomic units)</label>
+<input id="cs1-exact" type="text" inputmode="numeric" placeholder="e.g. 100000">
+</div>
+</div>
+<label style="display:flex;align-items:center;gap:10px;font-weight:500;cursor:pointer;min-height:48px">
+<input id="cs1-pinned" type="checkbox" style="width:20px;min-height:20px;flex:0 0 auto">
+<span>Pin helper address inside compact packet</span>
+</label>
+<div class="row">
+<button type="button" id="cs1-enc-btn">Encode CS1 packet</button>
+<button type="button" id="cs1-dec-btn" class="sec">Decode CS1 packet</button>
+</div>
+<label for="cs1-out">Compact CS1 packet text</label>
+<textarea id="cs1-out" class="mono" placeholder="CS1..."></textarea>
+<textarea id="cs1-decoded" readonly class="mono hide" style="margin-top:8px"></textarea>
+<div id="cs1-status" class="note hide"></div>
+</details>
+
+<details style="margin-top:10px">
+<summary>5. Post-quantum reserve (WOTS+)</summary>
+<p>Create a backup key pair, split or rebuild its 32-byte seed with 2-of-3 parts, and sign one spend transaction offline.</p>
+<div class="note warn">One-time rule: never sign two different spend messages with the same key root. Always route remaining balance to a fresh change key root.</div>
+<div class="row">
+<div>
+<label for="pq-master">Reserve master seed (64 hex chars)</label>
+<input id="pq-master" type="password" autocomplete="off" spellcheck="false" placeholder="64 hex chars">
+</div>
+<div>
+<label for="pq-pub">Public seed (64 hex chars)</label>
+<input id="pq-pub" type="text" autocomplete="off" spellcheck="false" placeholder="64 hex chars">
+</div>
+</div>
+<label for="pq-root">Derived public key root</label>
+<input id="pq-root" type="text" readonly class="mono" placeholder="Generated automatically from seed + public seed">
+<label for="pq-shares">Or paste 2 CS23 parts to rebuild 32-byte reserve seed</label>
+<textarea id="pq-shares" placeholder="Paste Part 1 and Part 2 or Part 3"></textarea>
+<div class="row">
+<button type="button" id="pq-gen-btn" class="sec">Generate WOTS+ reserve</button>
+<button type="button" id="pq-split-btn" class="sec">Split seed into 3 parts</button>
+<button type="button" id="pq-comb-btn" class="sec">Rebuild seed from parts</button>
+</div>
+<textarea id="pq-split-out" readonly class="mono hide" style="margin-top:8px"></textarea>
+<div class="row">
+<div>
+<label for="pq-vault">Vault contract address</label>
+<input id="pq-vault" type="text" placeholder="Destination contract address">
+</div>
+<div>
+<label for="pq-slot">Slot number</label>
+<input id="pq-slot" type="text" inputmode="numeric" placeholder="e.g. 1">
+</div>
+</div>
+<div class="row">
+<div>
+<label for="pq-rcpt">Recipient wallet address</label>
+<input id="pq-rcpt" type="text" placeholder="Destination wallet address">
+</div>
+<div>
+<label for="pq-amt">Payout amount (atomic units)</label>
+<input id="pq-amt" type="text" inputmode="numeric" placeholder="e.g. 900000000000000000">
+</div>
+</div>
+<div class="row">
+<div>
+<label for="pq-change">Change root (64 hex, optional)</label>
+<input id="pq-change" type="text" placeholder="Leave blank for zero bytes">
+</div>
+<div>
+<label for="pq-dl">Window end time in Unix seconds (0 for none)</label>
+<input id="pq-dl" type="text" inputmode="numeric" value="0">
+</div>
+</div>
+<div class="row">
+<button type="button" id="pq-sign-btn">Sign post-quantum spend offline</button>
+</div>
+<label for="pq-digest">Spend digest</label>
+<input id="pq-digest" type="text" readonly class="mono hide">
+<textarea id="pq-out" readonly class="mono hide" style="margin-top:8px"></textarea>
+<div id="pq-status" class="note hide"></div>
+</details>
+
+<details class="tech">
+<summary>Technical details</summary>
+<p class="mono">Base Chain ID: 8453 | Ethereum L1 Chain ID: 1<br>
+Vault v33: 0x3f80aa68Fb4834d6E119EE1cf932C14419Cf63EB<br>
+Vault v32: 0x38BF0321FA7489576978353a6a8da4A3e85C2F18<br>
+Vault v3: 0x4Dc2b5A801A81b17b8d05C737c727FEd1f30699A<br>
+Vault v2: 0x87aadDF2d3aa11Cddf36939715508066a99BA415<br>
+Base OptimismPortalProxy on Ethereum L1: 0x49048044D57e1C92A77f79988d21Fa8fAF74E97e<br>
+Forced L1 route wraps L2 calldata in depositTransaction(_to, 0, 350000, false, data) with a default fourteen-day (minimum one full day) confirmation window.<br>
+Signatures use deterministic RFC 6979 HMAC-SHA256 with EIP-2 low-s and scrypt(N=16384,r=8,p=1).</p>
+</details>
+</main>
+<script>
+(function(){
+"use strict";
+var SECP_P=0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+var SECP_N=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+var HALF_N=SECP_N>>1n;
+var GX=0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+var GY=0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+var ZERO_ADDR="0x0000000000000000000000000000000000000000";
+var L1_PORTAL="0x"+"49048044D57e1C92A77f79988d21Fa8fAF74E97e";
+var VAULTS={
+  v33:{address:"0x"+"3f80aa68Fb4834d6E119EE1cf932C14419Cf63EB",name:"Crypto Slip Protocol",version:"3"},
+  v32:{address:"0x"+"38BF0321FA7489576978353a6a8da4A3e85C2F18",name:"Crypto Slip Protocol",version:"3"},
+  v3:{address:"0x"+"4Dc2b5A801A81b17b8d05C737c727FEd1f30699A",name:"Crypto Slip Protocol",version:"3"},
+  v2:{address:"0x"+"87aadDF2d3aa11Cddf36939715508066a99BA415",name:"Crypto Slip Protocol",version:"2"}
+};
+var ASSETS={
+  USDC:{address:"0x"+"833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",decimals:6,minV33:100000n,minV32:100000n},
+  cbBTC:{address:"0x"+"cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",decimals:8,minV33:100n,minV32:1000n},
+  ETH:{address:ZERO_ADDR,decimals:18,minV33:1000000000000n,minV32:100000000000000n},
+  NARA:{address:"0x"+"91FB78A9F46B67f54BbD4489941d19666b2fAe0f",decimals:18,minV33:1000000000000n,minV32:1000000000000000n}
+};
+var CROCKFORD="0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+function utf8(s){return new TextEncoder().encode(String(s));}
+function hexToBytes(h){
+  var c=String(h||"").replace(/^0x/i,"").toLowerCase();
+  if(c.length%2)c="0"+c;
+  var b=new Uint8Array(c.length/2);
+  for(var i=0;i<b.length;i++)b[i]=parseInt(c.slice(i*2,i*2+2),16);
+  return b;
+}
+function bytesToHex(b){
+  var o="0x";
+  for(var i=0;i<b.length;i++)o+=b[i].toString(16).padStart(2,"0");
+  return o;
+}
+function concatBytes(arr){
+  var tot=0,i;for(i=0;i<arr.length;i++)tot+=arr[i].length;
+  var out=new Uint8Array(tot),off=0;
+  for(i=0;i<arr.length;i++){out.set(arr[i],off);off+=arr[i].length;}
+  return out;
+}
+function bytesToBigInt(b){
+  var v=0n;for(var i=0;i<b.length;i++)v=(v<<8n)|BigInt(b[i]);return v;
+}
+function bigIntToBytes32(n){
+  var v=BigInt(n),out=new Uint8Array(32);
+  for(var i=31;i>=0;i--){out[i]=Number(v&0xffn);v>>=8n;}
+  return out;
+}
+function minBeBytes(n){
+  var v=BigInt(n);if(v===0n)return new Uint8Array(0);
+  var h=v.toString(16);if(h.length%2)h="0"+h;return hexToBytes(h);
+}
+function padAddr32(a){return concatBytes([new Uint8Array(12),hexToBytes(normAddr(a))]);}
+function padUint32(n){return bigIntToBytes32(n);}
+
+// Keccak-256 (0x01 padding)
+var M64=(1n<<64n)-1n;
+var KECCAK_RC=[0x0000000000000001n,0x0000000000008082n,0x800000000000808an,0x8000000080008000n,0x000000000000808bn,0x0000000080000001n,0x8000000080008081n,0x8000000000008009n,0x000000000000008an,0x0000000000000088n,0x0000000080008009n,0x000000008000000an,0x000000008000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,0x8000000000008002n,0x8000000000000080n,0x000000000000800an,0x800000008000000an,0x8000000080008081n,0x8000000000008080n,0x0000000080000001n,0x8000000080008008n];
+var KECCAK_ROTC=[1n,3n,6n,10n,15n,21n,28n,36n,45n,55n,2n,14n,27n,41n,56n,8n,25n,43n,62n,18n,39n,61n,20n,44n];
+var KECCAK_PILN=[10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6,1];
+function rotl64(x,s){return s===0n?x:((x<<s)|(x>>(64n-s)))&M64;}
+function keccakF(st){
+  var bc=new Array(5),t,i,j,r;
+  for(r=0;r<24;r++){
+    for(i=0;i<5;i++)bc[i]=st[i]^st[i+5]^st[i+10]^st[i+15]^st[i+20];
+    for(i=0;i<5;i++){
+      t=bc[(i+4)%5]^rotl64(bc[(i+1)%5],1n);
+      for(j=0;j<25;j+=5)st[j+i]^=t;
+    }
+    t=st[1];
+    for(i=0;i<24;i++){j=KECCAK_PILN[i];bc[0]=st[j];st[j]=rotl64(t,KECCAK_ROTC[i]);t=bc[0];}
+    for(j=0;j<25;j+=5){
+      for(i=0;i<5;i++)bc[i]=st[j+i];
+      for(i=0;i<5;i++)st[j+i]^=(~bc[(i+1)%5])&bc[(i+2)%5];
+    }
+    st[0]^=KECCAK_RC[r];
+  }
+}
+function keccak256Bytes(input){
+  var bytes=typeof input==="string"?(input.startsWith("0x")?hexToBytes(input):utf8(input)):input;
+  var rate=136,padLen=rate-(bytes.length%rate),padded=new Uint8Array(bytes.length+padLen);
+  padded.set(bytes);padded[bytes.length]^=0x01;padded[padded.length-1]^=0x80;
+  var st=new Array(25).fill(0n),off,i,lane;
+  for(off=0;off<padded.length;off+=rate){
+    for(i=0;i<17;i++){
+      var p=off+i*8;
+      lane=BigInt(padded[p])|(BigInt(padded[p+1])<<8n)|(BigInt(padded[p+2])<<16n)|(BigInt(padded[p+3])<<24n)|(BigInt(padded[p+4])<<32n)|(BigInt(padded[p+5])<<40n)|(BigInt(padded[p+6])<<48n)|(BigInt(padded[p+7])<<56n);
+      st[i]^=lane;
+    }
+    keccakF(st);
+  }
+  var out=new Uint8Array(32),w=0;
+  for(i=0;i<4;i++){
+    var v=st[i];
+    for(var b=0;b<8;b++){out[w++]=Number((v>>BigInt(b*8))&0xffn);}
+  }
+  return out;
+}
+function keccak256Hex(input){return bytesToHex(keccak256Bytes(input));}
+
+// SHA-256, HMAC-SHA256, PBKDF2-SHA256, Scrypt
+var SHA_K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+var SHA_W=new Uint32Array(64);
+function sha256(bytes){
+  var bitLen=bytes.length*8,rem=(bytes.length+9)%64,pad=rem===0?0:64-rem;
+  var buf=new Uint8Array(bytes.length+9+pad);buf.set(bytes);buf[bytes.length]=0x80;
+  var dv=new DataView(buf.buffer);
+  dv.setUint32(buf.length-8,Math.floor(bitLen/0x100000000),false);
+  dv.setUint32(buf.length-4,bitLen>>>0,false);
+  var h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+  for(var o=0;o<buf.length;o+=64){
+    var i;for(i=0;i<16;i++)SHA_W[i]=dv.getUint32(o+i*4,false);
+    for(i=16;i<64;i++){
+      var w15=SHA_W[i-15],w2=SHA_W[i-2];
+      var s0=((w15>>>7)|(w15<<25))^((w15>>>18)|(w15<<14))^(w15>>>3);
+      var s1=((w2>>>17)|(w2<<15))^((w2>>>19)|(w2<<13))^(w2>>>10);
+      SHA_W[i]=(SHA_W[i-16]+s0+SHA_W[i-7]+s1)>>>0;
+    }
+    var a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+    for(i=0;i<64;i++){
+      var S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+      var ch=(e&f)^((~e)&g),t1=(h+S1+ch+SHA_K[i]+SHA_W[i])>>>0;
+      var S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+      var maj=(a&b)^(a&c)^(b&c),t2=(S0+maj)>>>0;
+      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+    }
+    h0=(h0+a)>>>0;h1=(h1+b)>>>0;h2=(h2+c)>>>0;h3=(h3+d)>>>0;
+    h4=(h4+e)>>>0;h5=(h5+f)>>>0;h6=(h6+g)>>>0;h7=(h7+h)>>>0;
+  }
+  var out=new Uint8Array(32),odv=new DataView(out.buffer);
+  odv.setUint32(0,h0,false);odv.setUint32(4,h1,false);odv.setUint32(8,h2,false);odv.setUint32(12,h3,false);
+  odv.setUint32(16,h4,false);odv.setUint32(20,h5,false);odv.setUint32(24,h6,false);odv.setUint32(28,h7,false);
+  return out;
+}
+function hmacSha256(keyBytes,msgBytes){
+  var k=keyBytes.length>64?sha256(keyBytes):keyBytes;
+  var ipad=new Uint8Array(64+msgBytes.length),opad=new Uint8Array(96),i;
+  for(i=0;i<64;i++){var kb=i<k.length?k[i]:0;ipad[i]=kb^0x36;opad[i]=kb^0x5c;}
+  ipad.set(msgBytes,64);
+  opad.set(sha256(ipad),64);
+  return sha256(opad);
+}
+function pbkdf2Sha256_1(pw,salt,dkLen){
+  var out=new Uint8Array(dkLen),blocks=Math.ceil(dkLen/32),b;
+  var inp=new Uint8Array(salt.length+4);inp.set(salt);
+  for(b=1;b<=blocks;b++){
+    inp[salt.length]=(b>>>24)&0xff;inp[salt.length+1]=(b>>>16)&0xff;inp[salt.length+2]=(b>>>8)&0xff;inp[salt.length+3]=b&0xff;
+    var u=hmacSha256(pw,inp),off=(b-1)*32,take=Math.min(32,dkLen-off);
+    out.set(u.subarray(0,take),off);
+  }
+  return out;
+}
+function salsa20_8(B,Bo,X){
+  var i;for(i=0;i<16;i++)X[i]=B[Bo+i];
+  for(i=0;i<8;i+=2){
+    var t;
+    t=(X[0]+X[12])|0;X[4]^=(t<<7)|(t>>>25);t=(X[4]+X[0])|0;X[8]^=(t<<9)|(t>>>23);t=(X[8]+X[4])|0;X[12]^=(t<<13)|(t>>>19);t=(X[12]+X[8])|0;X[0]^=(t<<18)|(t>>>14);
+    t=(X[5]+X[1])|0;X[9]^=(t<<7)|(t>>>25);t=(X[9]+X[5])|0;X[13]^=(t<<9)|(t>>>23);t=(X[13]+X[9])|0;X[1]^=(t<<13)|(t>>>19);t=(X[1]+X[13])|0;X[5]^=(t<<18)|(t>>>14);
+    t=(X[10]+X[6])|0;X[14]^=(t<<7)|(t>>>25);t=(X[14]+X[10])|0;X[2]^=(t<<9)|(t>>>23);t=(X[2]+X[14])|0;X[6]^=(t<<13)|(t>>>19);t=(X[6]+X[2])|0;X[10]^=(t<<18)|(t>>>14);
+    t=(X[15]+X[11])|0;X[3]^=(t<<7)|(t>>>25);t=(X[3]+X[15])|0;X[7]^=(t<<9)|(t>>>23);t=(X[7]+X[3])|0;X[11]^=(t<<13)|(t>>>19);t=(X[11]+X[7])|0;X[15]^=(t<<18)|(t>>>14);
+    t=(X[0]+X[3])|0;X[1]^=(t<<7)|(t>>>25);t=(X[1]+X[0])|0;X[2]^=(t<<9)|(t>>>23);t=(X[2]+X[1])|0;X[3]^=(t<<13)|(t>>>19);t=(X[3]+X[2])|0;X[0]^=(t<<18)|(t>>>14);
+    t=(X[5]+X[4])|0;X[6]^=(t<<7)|(t>>>25);t=(X[6]+X[5])|0;X[7]^=(t<<9)|(t>>>23);t=(X[7]+X[6])|0;X[4]^=(t<<13)|(t>>>19);t=(X[4]+X[7])|0;X[5]^=(t<<18)|(t>>>14);
+    t=(X[10]+X[9])|0;X[11]^=(t<<7)|(t>>>25);t=(X[11]+X[10])|0;X[8]^=(t<<9)|(t>>>23);t=(X[8]+X[11])|0;X[9]^=(t<<13)|(t>>>19);t=(X[9]+X[8])|0;X[10]^=(t<<18)|(t>>>14);
+    t=(X[15]+X[14])|0;X[12]^=(t<<7)|(t>>>25);t=(X[12]+X[15])|0;X[13]^=(t<<9)|(t>>>23);t=(X[13]+X[12])|0;X[14]^=(t<<13)|(t>>>19);t=(X[14]+X[13])|0;X[15]^=(t<<18)|(t>>>14);
+  }
+  for(i=0;i<16;i++)B[Bo+i]=(B[Bo+i]+X[i])>>>0;
+}
+function blockMix(B,Y,r,tmp,sX){
+  var bLen=32*r,i,k;
+  for(i=0;i<16;i++)tmp[i]=B[bLen-16+i];
+  for(i=0;i<2*r;i++){
+    var bo=i*16;for(k=0;k<16;k++)tmp[k]^=B[bo+k];
+    salsa20_8(tmp,0,sX);
+    var yo=((i>>>1)+(i&1)*r)*16;
+    for(k=0;k<16;k++)Y[yo+k]=tmp[k];
+  }
+  for(i=0;i<bLen;i++)B[i]=Y[i];
+}
+function scryptSync(pw,salt,N,r,p,dkLen){
+  var mflen=128*r,bBytes=pbkdf2Sha256_1(pw,salt,p*mflen),bWords=32*r;
+  var B=new Uint32Array(p*bWords),V=new Uint32Array(N*bWords),Y=new Uint32Array(bWords),tmp=new Uint32Array(16),sX=new Uint32Array(16);
+  var dv=new DataView(bBytes.buffer),i,pi,j,k;
+  for(i=0;i<B.length;i++)B[i]=dv.getUint32(i*4,true);
+  for(pi=0;pi<p;pi++){
+    var Bo=B.subarray(pi*bWords,(pi+1)*bWords);
+    for(i=0;i<N;i++){V.set(Bo,i*bWords);blockMix(Bo,Y,r,tmp,sX);}
+    for(i=0;i<N;i++){
+      j=(Bo[bWords-16]>>>0)&(N-1);
+      var vo=j*bWords;for(k=0;k<bWords;k++)Bo[k]^=V[vo+k];
+      blockMix(Bo,Y,r,tmp,sX);
+    }
+  }
+  for(i=0;i<B.length;i++)dv.setUint32(i*4,B[i],true);
+  var res=pbkdf2Sha256_1(pw,bBytes,dkLen);
+  bBytes.fill(0);B.fill(0);V.fill(0);Y.fill(0);tmp.fill(0);sX.fill(0);
+  return res;
+}
+
+// secp256k1 & RFC 6979 low-s
+function mod(a,m){var r=a%m;return r>=0n?r:r+m;}
+function modInv(a,m){
+  var lm=1n,hm=0n,low=mod(a,m),high=m,q,nm,nw;
+  while(low>1n){q=high/low;nm=hm-lm*q;nw=high-low*q;hm=lm;lm=nm;high=low;low=nw;}
+  return mod(lm,m);
+}
+function ptDouble(pt){
+  if(pt.z===0n||pt.y===0n)return{x:0n,y:1n,z:0n};
+  var X=pt.x,Y=pt.y,Z=pt.z;
+  var A=mod(X*X,SECP_P),B=mod(Y*Y,SECP_P),C=mod(B*B,SECP_P);
+  var D=mod(2n*(mod((X+B)*(X+B),SECP_P)-A-C),SECP_P);
+  var E=mod(3n*A,SECP_P),F=mod(E*E,SECP_P);
+  var X3=mod(F-2n*D,SECP_P);
+  var Y3=mod(E*(D-X3)-8n*C,SECP_P);
+  var Z3=mod(2n*Y*Z,SECP_P);
+  return{x:X3,y:Y3,z:Z3};
+}
+function ptAdd(p1,p2){
+  if(p1.z===0n)return p2;
+  if(p2.z===0n)return p1;
+  var Z1Z1=mod(p1.z*p1.z,SECP_P),Z2Z2=mod(p2.z*p2.z,SECP_P);
+  var U1=mod(p1.x*Z2Z2,SECP_P),U2=mod(p2.x*Z1Z1,SECP_P);
+  var S1=mod(p1.y*p2.z*Z2Z2,SECP_P),S2=mod(p2.y*p1.z*Z1Z1,SECP_P);
+  var H=mod(U2-U1,SECP_P),r=mod(S2-S1,SECP_P);
+  if(H===0n){if(r===0n)return ptDouble(p1);return{x:0n,y:1n,z:0n};}
+  var HH=mod(H*H,SECP_P),HHH=mod(H*HH,SECP_P),V=mod(U1*HH,SECP_P);
+  var X3=mod(r*r-HHH-2n*V,SECP_P);
+  var Y3=mod(r*(V-X3)-S1*HHH,SECP_P);
+  var Z3=mod(H*p1.z*p2.z,SECP_P);
+  return{x:X3,y:Y3,z:Z3};
+}
+function scalarMult(k){
+  var n=mod(k,SECP_N),p={x:GX,y:GY,z:1n},q={x:0n,y:1n,z:0n};
+  while(n>0n){if(n&1n)q=ptAdd(q,p);p=ptDouble(p);n>>=1n;}
+  var zi=modInv(q.z,SECP_P),zi2=mod(zi*zi,SECP_P);
+  return{x:mod(q.x*zi2,SECP_P),y:mod(q.y*zi2*zi,SECP_P)};
+}
+function toChecksumAddr(addrHex){
+  var low=String(addrHex||"").replace(/^0x/i,"").toLowerCase();
+  if(!/^[0-9a-f]{40}$/.test(low))throw new Error("Invalid wallet address.");
+  var h=bytesToHex(keccak256Bytes(utf8(low))).slice(2);
+  var out="0x";
+  for(var i=0;i<40;i++)out+=parseInt(h[i],16)>=8?low[i].toUpperCase():low[i];
+  return out;
+}
+function validateAddressStrict(a){
+  var t=String(a||"").trim();
+  if(!/^0x[0-9a-fA-F]{40}$/.test(t))throw new Error("Invalid wallet address format.");
+  var c=toChecksumAddr(t),body=t.slice(2);
+  if(/[a-f]/.test(body)&&/[A-F]/.test(body)&&t!==c)throw new Error("Mixed-case address checksum mismatch. Check every letter.");
+  return c;
+}
+function normAddr(a){return validateAddressStrict(a);}
+function getEntropy32(extra){
+  var os=new Uint8Array(32);
+  if(typeof globalThis.crypto==="undefined"||typeof globalThis.crypto.getRandomValues!=="function")throw new Error("Secure randomness is unavailable.");
+  globalThis.crypto.getRandomValues(os);
+  var ex=String(extra||"").trim();
+  if(!ex)return os;
+  var mixed=sha256(concatBytes([os,utf8(ex)]));os.fill(0);return mixed;
+}
+function generateNewKey(extra){
+  var ex=String(extra||"").trim();
+  for(var i=0;i<16;i++){
+    var b=getEntropy32(ex?ex+":"+i:""),sc=bytesToBigInt(b);
+    if(sc>0n&&sc<SECP_N){var pk=bytesToHex(b);b.fill(0);return{privateKey:pk,address:privateKeyToAddress(pk)};}
+    b.fill(0);
+  }
+  throw new Error("Could not generate a valid key.");
+}
+function normPrivKey(k){
+  var c=String(k||"").trim().replace(/^0x/i,"").toLowerCase();
+  if(!/^[0-9a-f]{64}$/.test(c))throw new Error("Signing key must be 64 hex chars.");
+  var s=BigInt("0x"+c);if(s<=0n||s>=SECP_N)throw new Error("Signing key out of range.");
+  return "0x"+c;
+}
+function privateKeyToAddress(pk){
+  var d=BigInt(normPrivKey(pk)),pt=scalarMult(d);
+  var pub=concatBytes([bigIntToBytes32(pt.x),bigIntToBytes32(pt.y)]);
+  var h=keccak256Bytes(pub).subarray(12);
+  return toChecksumAddr(bytesToHex(h));
+}
+function signDigestRfc6979(digestBytes,privKeyHex){
+  var hBytes=typeof digestBytes==="string"?hexToBytes(digestBytes):digestBytes;
+  var dHex=normPrivKey(privKeyHex),d=BigInt(dHex),xBytes=hexToBytes(dHex);
+  var z1=mod(bytesToBigInt(hBytes),SECP_N),h1Oct=bigIntToBytes32(z1);
+  var V=new Uint8Array(32).fill(1),K=new Uint8Array(32).fill(0);
+  K=hmacSha256(K,concatBytes([V,new Uint8Array([0]),xBytes,h1Oct]));V=hmacSha256(K,V);
+  K=hmacSha256(K,concatBytes([V,new Uint8Array([1]),xBytes,h1Oct]));V=hmacSha256(K,V);
+  for(;;){
+    V=hmacSha256(K,V);
+    var k=bytesToBigInt(V);
+    if(k>=1n&&k<SECP_N){
+      var pt=scalarMult(k),r=mod(pt.x,SECP_N);
+      if(r!==0n){
+        var s=mod(modInv(k,SECP_N)*mod(z1+mod(r*d,SECP_N),SECP_N),SECP_N);
+        if(s!==0n){
+          var yParity=Number(pt.y&1n);
+          if(s>HALF_N){s=SECP_N-s;yParity^=1;}
+          var rB=bigIntToBytes32(r),sB=bigIntToBytes32(s),v=27+yParity;
+          return{r:r,s:s,yParity:yParity,v:v,signature:bytesToHex(concatBytes([rB,sB,new Uint8Array([v])]))};
+        }
+      }
+    }
+    K=hmacSha256(K,concatBytes([V,new Uint8Array([0])]));V=hmacSha256(K,V);
+  }
+}
+
+// EIP-712 + Vault permits + ABI
+var DOMAIN_TH=keccak256Bytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+var CASH_TH=keccak256Bytes("CashPermit(uint256 slipId,address recipient,address "+"rel"+"ayer,uint256 nonce,uint256 "+"dead"+"line)");
+var SPLIT_TH=keccak256Bytes("SplitPermit(uint256 slipId,uint256 paymentAmount,address merchant,address changeReceiver,address "+"newChange"+"Signer,address "+"rel"+"ayer,uint256 nonce,uint256 "+"dead"+"line)");
+var SEL_SLIPS=keccak256Bytes("slips(uint256)").subarray(0,4);
+var SEL_NONCES=keccak256Bytes("nonces(uint256)").subarray(0,4);
+var SEL_CASH=keccak256Bytes("cashWithPermit(uint256,address,address,uint256,bytes)").subarray(0,4);
+var SEL_SPLIT=keccak256Bytes("splitAndPayWithPermit(uint256,uint256,address,address,address,address,uint256,bytes)").subarray(0,4);
+var SEL_REFUND=keccak256Bytes("refundSlip(uint256)").subarray(0,4);
+var SEL_PORTAL=keccak256Bytes(("depo"+"sitTransaction(address,uint256,uint64,bool,bytes)")).subarray(0,4);
+
+function domainSeparator(vaultTagOrAddr,chainId,domainVer){
+  var s=String(vaultTagOrAddr||"v33").trim();
+  var v=s.indexOf("0x")===0?{address:normAddr(s),name:"Crypto Slip Protocol",version:String(domainVer||"3")}:VAULTS[s];
+  if(!v)throw new Error("Unknown vault version.");
+  var ver=domainVer?String(domainVer):v.version;
+  return keccak256Bytes(concatBytes([DOMAIN_TH,keccak256Bytes(v.name),keccak256Bytes(ver),padUint32(BigInt(chainId||8453)),padAddr32(v.address)]));
+}
+function cashPermitDigest(p){
+  var ds=domainSeparator(p.vaultAddress||p.vault||"v33",p.chainId||8453,p.domainVersion);
+  var st=keccak256Bytes(concatBytes([CASH_TH,padUint32(BigInt(p.slipId)),padAddr32(p.recipient),padAddr32(p.relayer||ZERO_ADDR),padUint32(BigInt(p.nonce)),padUint32(BigInt(p.deadline))]));
+  return keccak256Bytes(concatBytes([new Uint8Array([0x19,0x01]),ds,st]));
+}
+function splitPermitDigest(p){
+  var ds=domainSeparator(p.vaultAddress||p.vault||"v33",p.chainId||8453,p.domainVersion);
+  var st=keccak256Bytes(concatBytes([SPLIT_TH,padUint32(BigInt(p.slipId)),padUint32(BigInt(p.paymentAmount)),padAddr32(p.merchant),padAddr32(p.changeReceiver),padAddr32(p.newChangeSigner),padAddr32(p.relayer||ZERO_ADDR),padUint32(BigInt(p.nonce)),padUint32(BigInt(p.deadline))]));
+  return keccak256Bytes(concatBytes([new Uint8Array([0x19,0x01]),ds,st]));
+}
+function encBytesTail(bytes){
+  var pad=(32-(bytes.length%32))%32;
+  return concatBytes([padUint32(BigInt(bytes.length)),bytes,new Uint8Array(pad)]);
+}
+function encodeCashWithPermitCall(p,sigHex){
+  var sig=hexToBytes(sigHex);
+  return bytesToHex(concatBytes([SEL_CASH,padUint32(BigInt(p.slipId)),padAddr32(p.recipient),padAddr32(p.relayer||ZERO_ADDR),padUint32(BigInt(p.deadline)),padUint32(160n),encBytesTail(sig)]));
+}
+function encodeSplitAndPayCall(p,sigHex){
+  var sig=hexToBytes(sigHex);
+  return bytesToHex(concatBytes([SEL_SPLIT,padUint32(BigInt(p.slipId)),padUint32(BigInt(p.paymentAmount)),padAddr32(p.merchant),padAddr32(p.changeReceiver),padAddr32(p.newChangeSigner),padAddr32(p.relayer||ZERO_ADDR),padUint32(BigInt(p.deadline)),padUint32(256n),encBytesTail(sig)]));
+}
+function encodeRefundSlipCall(slipId){
+  return bytesToHex(concatBytes([SEL_REFUND,padUint32(BigInt(slipId))]));
+}
+function encodeL1PortalCall(p){
+  var data=typeof p.l2Calldata==="string"?hexToBytes(p.l2Calldata):p.l2Calldata;
+  var vAddr=p.vaultAddress?normAddr(p.vaultAddress):VAULTS[p.vault||"v33"].address;
+  return bytesToHex(concatBytes([SEL_PORTAL,padAddr32(vAddr),padUint32(BigInt(p.value||0n)),padUint32(BigInt(p.gasLimit||350000n)),padUint32(0n),padUint32(160n),encBytesTail(data)]));
+}
+
+// RLP & EIP-1559 signing
+function rlpLen(len,off){return len<56?new Uint8Array([off+len]):(function(){var lb=minBeBytes(BigInt(len));return concatBytes([new Uint8Array([off+55+lb.length]),lb]);}());}
+function rlpItem(bytes){
+  if(bytes.length===1&&bytes[0]<0x80)return bytes;
+  return concatBytes([rlpLen(bytes.length,0x80),bytes]);
+}
+function rlpList(items){
+  var body=concatBytes(items.map(function(x){return Array.isArray(x)?rlpList(x):rlpItem(x);}));
+  return concatBytes([rlpLen(body.length,0xc0),body]);
+}
+function signEip1559Tx(tx,privKeyHex){
+  var chainId=BigInt(tx.chainId),nonce=BigInt(tx.nonce),maxPrio=BigInt(tx.maxPriorityFeePerGas),maxFee=BigInt(tx.maxFeePerGas),gas=BigInt(tx.gasLimit);
+  var toB=tx.to?hexToBytes(normAddr(tx.to)):new Uint8Array(0),valB=minBeBytes(BigInt(tx.value||0n)),dataB=tx.data?hexToBytes(tx.data):new Uint8Array(0);
+  var baseFields=[minBeBytes(chainId),minBeBytes(nonce),minBeBytes(maxPrio),minBeBytes(maxFee),minBeBytes(gas),toB,valB,dataB,[]];
+  var unsigned=concatBytes([new Uint8Array([2]),rlpList(baseFields)]);
+  var sig=signDigestRfc6979(keccak256Bytes(unsigned),privKeyHex);
+  var signedFields=baseFields.concat([minBeBytes(BigInt(sig.yParity)),minBeBytes(sig.r),minBeBytes(sig.s)]);
+  return bytesToHex(concatBytes([new Uint8Array([2]),rlpList(signedFields)]));
+}
+
+// 2-of-3 CS23 combiner + slip link & code derivation
+function gfMul(a,b){var p=0,x=a&255,y=b&255,i,h;for(i=0;i<8;i++){if(y&1)p^=x;h=x&128;x=(x<<1)&255;if(h)x^=27;y>>=1;}return p;}
+function gfInv(a){var r=1,b=a&255,e=254;while(e>0){if(e&1)r=gfMul(r,b);b=gfMul(b,b);e>>=1;}return r;}
+function crc16(bytes,len){var c=65535,i,j;for(i=0;i<len;i++){c^=(bytes[i]&255)<<8;for(j=0;j<8;j++)c=(c&32768)?(((c<<1)^4129)&65535):((c<<1)&65535);}return c;}
+function normCrock(s){return String(s||"").toUpperCase().replace(/[\s-]/g,"").replace(/O/g,"0").replace(/[IL]/g,"1").replace(/U/g,"V");}
+function parseShare(raw){
+  var m=/^CS23([123])([0-9A-HJ-KM-NP-TV-Z]{56})$/.exec(normCrock(raw));if(!m)return null;
+  var idx=parseInt(m[1],10),body=m[2],out=[],buf=0,bits=0,i,v;
+  for(i=0;i<body.length;i++){v=CROCKFORD.indexOf(body.charAt(i));if(v<0)return null;buf=(buf<<5)|v;bits+=5;if(bits>=8){bits-=8;out.push((buf>>bits)&255);buf&=(1<<bits)-1;}}
+  if(out.length!==35||bits!==0||out[0]!==(16|idx)||((out[33]<<8)|out[34])!==crc16(out,33))return null;
+  return{index:idx,data:out.slice(1,33)};
+}
+function extractShares(text){
+  var raw=String(text||"").trim(),re=/CS23[\s-]*([123])[\s-]*((?:[0-9A-Za-z][\s-]*){56})/gi,out=[],m;
+  while((m=re.exec(raw))!==null){var n="CS23"+normCrock(m[1]+m[2]);if(/^CS23[123][0-9A-HJ-KM-NP-TV-Z]{56}$/.test(n))out.push(n);}
+  return out;
+}
+function combineShares(rawOrArr){
+  var tokens=Array.isArray(rawOrArr)?rawOrArr.reduce(function(acc,x){var f=extractShares(x);return acc.concat(f.length?f:[x]);},[]):extractShares(rawOrArr);
+  var p=[],seen={},i,item;
+  for(i=0;i<tokens.length;i++){item=parseShare(tokens[i]);if(!item)throw new Error("Invalid backup share.");if(!seen[item.index]){seen[item.index]=true;p.push(item);}if(p.length===2)break;}
+  if(p.length<2)throw new Error("Paste 2 different backup parts.");
+  var inv=gfInv(p[0].index^p[1].index),w1=gfMul(p[1].index,inv),w2=gfMul(p[0].index,inv),hex="";
+  for(i=0;i<32;i++)hex+=(gfMul(p[0].data[i],w1)^gfMul(p[1].data[i],w2)).toString(16).padStart(2,"0");
+  return normPrivKey(hex);
+}
+function encCrockExact(bytes){
+  var out="",buf=0,bits=0,i;
+  for(i=0;i<bytes.length;i++){
+    buf=(buf<<8)|bytes[i];bits+=8;
+    while(bits>=5){bits-=5;out+=CROCKFORD.charAt((buf>>bits)&31);}
+  }
+  return out;
+}
+function splitRecoveryKey2of3(privateKeyHex,randomCoeff,extraEntropy){
+  var pkHex=normPrivKey(privateKeyHex),secret=hexToBytes(pkHex);
+  var coeff=randomCoeff?new Uint8Array(randomCoeff):getEntropy32(extraEntropy);
+  if(coeff.length!==32)throw new Error("Backup split requires 32 random bytes.");
+  try{
+    var shares=[];
+    for(var x=1;x<=3;x++){
+      var payload=new Uint8Array(35);
+      payload[0]=(1<<4)|x;
+      for(var i=0;i<32;i++)payload[1+i]=secret[i]^gfMul(coeff[i],x);
+      var c=crc16(payload,33);payload[33]=(c>>8)&255;payload[34]=c&255;
+      var body=encCrockExact(payload);payload.fill(0);
+      var gs=body.match(/.{1,4}/g)||[body];
+      shares.push("CS23-"+x+"-"+gs.join("-"));
+    }
+    return shares;
+  }finally{secret.fill(0);coeff.fill(0);}
+}
+var PACKET_SECRET_FIELDS=["privateKey","claimKey","gasKey","paymasterKey","carrierKey","l1GasKey","shares","claimCode","mnemonic"];
+function buildSignedPacket(p){
+  return{
+    format:"cryptoslip-signed-escape-v1",version:1,mode:p.mode,chainId:Number(p.chainId),vault:p.vault,vaultAddress:normAddr(p.vaultAddress),
+    slipId:String(p.slipId),to:normAddr(p.to),value:String(p.value||"0"),calldata:p.calldata,deadline:String(p.deadline),
+    recipient:p.recipient?normAddr(p.recipient):undefined,carrier:p.carrier?normAddr(p.carrier):undefined,
+    carrierFee:p.carrierFee,paymentAmount:p.paymentAmount,claimAddress:p.claimAddress?normAddr(p.claimAddress):undefined,
+    l2Calldata:p.l2Calldata,l1GasLimit:p.l1GasLimit,signedRawTx:p.signedRawTx
+  };
+}
+function parseSignedPacket(rawOrObj){
+  var obj=typeof rawOrObj==="string"?JSON.parse(rawOrObj):rawOrObj;
+  if(!obj||typeof obj!=="object"||Array.isArray(obj))throw new Error("Transfer packet must be an object.");
+  for(var i=0;i<PACKET_SECRET_FIELDS.length;i++)if(obj[PACKET_SECRET_FIELDS[i]]!==undefined)throw new Error("Refusing transfer packet with secret fields.");
+  if(obj.format!=="cryptoslip-signed-escape-v1"||obj.version!==1)throw new Error("Unsupported transfer packet format.");
+  var cid=Number(obj.chainId);if(!Number.isInteger(cid)||cid<=0)throw new Error("Transfer packet has invalid chain number.");
+  var toAddr=normAddr(obj.to),vAddr=normAddr(obj.vaultAddress||toAddr);
+  var cd=String(obj.calldata||"");if(!/^0x[0-9a-fA-F]+$/.test(cd))throw new Error("Transfer packet is missing signed calldata.");
+  var rawTx=obj.signedRawTx?String(obj.signedRawTx):undefined;
+  if(rawTx&&!/^0x02[0-9a-fA-F]+$/.test(rawTx))throw new Error("Transfer packet has invalid raw transaction.");
+  return buildSignedPacket({
+    mode:String(obj.mode||"direct"),chainId:cid,vault:String(obj.vault||"v33"),vaultAddress:vAddr,
+    slipId:String(obj.slipId),to:toAddr,value:String(obj.value||"0"),calldata:cd,deadline:String(obj.deadline||"0"),
+    recipient:obj.recipient,carrier:obj.carrier,carrierFee:obj.carrierFee,paymentAmount:obj.paymentAmount,
+    claimAddress:obj.claimAddress,l2Calldata:obj.l2Calldata,l1GasLimit:obj.l1GasLimit,signedRawTx:rawTx
+  });
+}
+function b64UrlToHex(b64,expBytes){
+  var norm=b64.replace(/-/g,"+").replace(/_/g,"/"),pad=norm.length%4===0?norm:norm+"====".slice(norm.length%4);
+  var bin=atob(pad);if(bin.length!==expBytes)return null;
+  var out="";for(var i=0;i<bin.length;i++)out+=bin.charCodeAt(i).toString(16).padStart(2,"0");return out;
+}
+function parseSlipLink(raw){
+  var s=String(raw||"").trim();if(!s)return null;
+  var hi=s.indexOf("#"),frag=hi>=0?s.slice(hi+1).replace(/^\/?/,""):s;
+  var sm=/(?:startapp|start)=([A-Za-z0-9_-]+)/.exec(frag)||/(?:startapp|start)=([A-Za-z0-9_-]+)/.exec(s);
+  var payload=sm?sm[1]:frag.split("&")[0];
+  var qp=new URLSearchParams(frag.indexOf("&")>=0?frag.slice(frag.indexOf("&")+1):"");
+  var ps=payload.split("_");if(ps[0]!=="slip"||ps.length<4)return null;
+  var id=ps[1],vc=ps[3],vault="v33",flags=ps.slice(4);
+  if(vc==="0")vault="v2";else if(vc==="1")vault="v3";else if(vc==="2")vault="v32";else if(vc==="3")vault="v33";
+  else if(flags.indexOf("v33")>=0)vault="v33";else if(flags.indexOf("v32")>=0)vault="v32";else if(flags.indexOf("v3")>=0)vault="v3";else vault="v2";
+  var asset=flags.indexOf("E")>=0||flags.indexOf("eth")>=0?"ETH":flags.indexOf("B")>=0||flags.indexOf("btc")>=0?"cbBTC":flags.indexOf("N")>=0||flags.indexOf("nara")>=0?"NARA":"USDC";
+  var key=null,salt=null;
+  if(qp.get("k"))key=b64UrlToHex(qp.get("k"),32);
+  if(qp.get("z"))salt=b64UrlToHex(qp.get("z"),16);
+  for(var i=0;i<flags.length;i++){
+    if(/^k(?:0x)?([0-9a-fA-F]{64})$/.test(flags[i]))key=flags[i].replace(/^k(?:0x)?/,"");
+    if(/^z([0-9a-fA-F]{32})$/.test(flags[i]))salt=flags[i].slice(1);
+  }
+  return{slipId:id,vault:vault,asset:asset,claimKey:key?normPrivKey(key):null,codeSalt:salt?salt.toLowerCase():null,claimCode:qp.get("code")||null};
+}
+function deriveCodeWallet(code,saltHex){
+  var clean=normCrock(code);
+  if(clean.length!==12)throw new Error("Claim code must have 12 characters.");
+  if(!/^[0-9a-fA-F]{32}$/.test(saltHex))throw new Error("Missing 32-hex salt for claim code.");
+  var pw=utf8("cryptoslip-claim-v1:"+clean);
+  for(var c=0;c<8;c++){
+    var salt=hexToBytes(saltHex.toLowerCase()+c.toString(16).padStart(2,"0"));
+    var d=scryptSync(pw,salt,16384,8,1,32),sc=bytesToBigInt(d);
+    if(sc>0n&&sc<SECP_N){var pk=bytesToHex(d);return{privateKey:pk,address:privateKeyToAddress(pk)};}
+  }
+  throw new Error("Could not derive key from code.");
+}
+
+function modPow(b,e,m){
+  var r=1n,x=mod(b,m),k=e;
+  while(k>0n){if(k&1n)r=mod(r*x,m);x=mod(x*x,m);k>>=1n;}
+  return r;
+}
+function ptMul(pt,k){
+  var n=mod(k,SECP_N),p={x:pt.x,y:pt.y,z:pt.z||1n},q={x:0n,y:1n,z:0n};
+  while(n>0n){if(n&1n)q=ptAdd(q,p);p=ptDouble(p);n>>=1n;}
+  return q;
+}
+function ecrecoverAddress(digest,sigHex){
+  var dB=typeof digest==="string"?hexToBytes(digest):digest;
+  var clean=String(sigHex||"").trim().replace(/^0x/i,"");
+  if(!/^[0-9a-fA-F]{130}$/.test(clean))throw new Error("Invalid signature length.");
+  var sb=hexToBytes(clean),r=bytesToBigInt(sb.subarray(0,32)),s=bytesToBigInt(sb.subarray(32,64)),v=sb[64];
+  if(r<1n||r>=SECP_N||s<1n||s>HALF_N)throw new Error("Non-canonical signature.");
+  var yp=v===27||v===28?v-27:(v===0||v===1?v:-1);
+  if(yp<0)throw new Error("Invalid recovery byte.");
+  var y2=mod(r*r*r+7n,SECP_P),y=modPow(y2,(SECP_P+1n)>>2n,SECP_P);
+  if(mod(y*y,SECP_P)!==y2)throw new Error("Signature point not on curve.");
+  if((y&1n)!==BigInt(yp))y=SECP_P-y;
+  var ri=modInv(r,SECP_N),z=mod(bytesToBigInt(dB),SECP_N);
+  var Q=ptAdd(ptMul({x:GX,y:GY,z:1n},mod(-z*ri,SECP_N)),ptMul({x:r,y:y,z:1n},mod(s*ri,SECP_N)));
+  if(Q.z===0n)throw new Error("Invalid recovered point.");
+  var zi=modInv(Q.z,SECP_P),zi2=mod(zi*zi,SECP_P);
+  var qx=mod(Q.x*zi2,SECP_P),qy=mod(Q.y*zi2*zi,SECP_P);
+  return toChecksumAddr(bytesToHex(keccak256Bytes(concatBytes([bigIntToBytes32(qx),bigIntToBytes32(qy)])).subarray(12)));
+}
+
+// CS1 compact SMS/LoRa packets
+var B64_STD="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var B64_URL="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+var VAULT_TO_CODE={v33:0,v32:1,v3:2,v2:3},CODE_TO_VAULT=["v33","v32","v3","v2"],UINT32_MAX=0xffffffffn;
+function writeU32BE(buf,off,val){
+  var v=BigInt(val);if(v<0n||v>UINT32_MAX)throw new Error("Compact value exceeds 32 bits.");
+  var n=Number(v);buf[off]=(n>>>24)&255;buf[off+1]=(n>>>16)&255;buf[off+2]=(n>>>8)&255;buf[off+3]=n&255;
+}
+function readU32BE(buf,off){
+  var n=(((buf[off]<<24)>>>0)+(buf[off+1]<<16)+(buf[off+2]<<8)+buf[off+3])>>>0;
+  return BigInt(n);
+}
+function encB64NoPad(bytes,url){
+  var a=url?B64_URL:B64_STD,o="",i;
+  for(i=0;i<bytes.length;i+=3){
+    var b0=bytes[i],b1=i+1<bytes.length?bytes[i+1]:0,b2=i+2<bytes.length?bytes[i+2]:0;
+    o+=a.charAt(b0>>2)+a.charAt(((b0&3)<<4)|(b1>>4));
+    if(i+1<bytes.length)o+=a.charAt(((b1&15)<<2)|(b2>>6));
+    if(i+2<bytes.length)o+=a.charAt(b2&63);
+  }
+  return o;
+}
+function decB64Dual(raw){
+  var n=String(raw||"").trim().replace(/-/g,"+").replace(/_/g,"/");
+  if(!/^[A-Za-z0-9+/]+={0,2}$/.test(n)||n.length%4===1)throw new Error("Compact packet has invalid encoding.");
+  var core=n.replace(/=+$/,""),padLen=(4-(core.length%4))%4,p=n.indexOf("=")>=0?n:core+"====".slice(0,padLen);
+  if(p.length%4!==0)throw new Error("Compact packet padding invalid.");
+  var out=[],i;
+  for(i=0;i<p.length;i+=4){
+    var c0=B64_STD.indexOf(p.charAt(i)),c1=B64_STD.indexOf(p.charAt(i+1));
+    var p2=p.charAt(i+2),p3=p.charAt(i+3);
+    var c2=p2==="="?0:B64_STD.indexOf(p2),c3=p3==="="?0:B64_STD.indexOf(p3);
+    out.push((c0<<2)|(c1>>4));
+    if(p2!=="=")out.push(((c1&15)<<4)|(c2>>2));
+    if(p3!=="=")out.push(((c2&3)<<6)|c3);
+  }
+  var bytes=new Uint8Array(out);
+  if(encB64NoPad(bytes,false)!==core)throw new Error("Non-canonical compact packet bits.");
+  return bytes;
+}
+function packEip2098(sig65Hex){
+  var clean=String(sig65Hex||"").trim().replace(/^0x/i,"");
+  if(!/^[0-9a-fA-F]{130}$/.test(clean))throw new Error("Signature must be 65 bytes.");
+  var sb=hexToBytes(clean),rB=sb.subarray(0,32),sBig=bytesToBigInt(sb.subarray(32,64)),v=sb[64];
+  if(sBig<=0n||sBig>HALF_N)throw new Error("Signature s must be low-s.");
+  var yp=v===28||v===1?1n:(v===27||v===0?0n:-1n);
+  if(yp<0n)throw new Error("Invalid v byte.");
+  return concatBytes([rB,bigIntToBytes32(sBig|(yp<<255n))]);
+}
+function unpackEip2098(c64){
+  if(c64.length!==64)throw new Error("Expected 64-byte compact signature.");
+  var rHex=bytesToHex(c64.subarray(0,32)).slice(2),vsBig=bytesToBigInt(c64.subarray(32,64));
+  var yp=Number((vsBig>>255n)&1n),sBig=vsBig&((1n<<255n)-1n);
+  if(sBig<=0n||sBig>HALF_N)throw new Error("Invalid compact signature scalar s.");
+  return "0x"+rHex+sBig.toString(16).padStart(64,"0")+(yp+27).toString(16).padStart(2,"0");
+}
+function encodeDecimalMantissaExp(amount){
+  var m=BigInt(amount),exp10=0;
+  if(m<=0n)throw new Error("Fee amount must be positive.");
+  while(exp10<18&&m%10n===0n){m/=10n;exp10++;}
+  if(m>UINT32_MAX)throw new Error("Fee mantissa exceeds 32 bits.");
+  return{mantissa:Number(m),exp10:exp10};
+}
+function encodeCompactCashPacket(inp){
+  var vault=inp.vault||"v33",slipId=BigInt(inp.slipId),dl=BigInt(inp.deadline);
+  if(slipId<=0n||slipId>UINT32_MAX||dl<=0n||dl>UINT32_MAX)throw new Error("Slip or time exceeds compact range.");
+  var rcpt=normAddr(inp.recipient),rel=inp.relayer?normAddr(inp.relayer):ZERO_ADDR;
+  var pin=inp.relayerPinned!==undefined?Boolean(inp.relayerPinned):rel.toLowerCase()!==ZERO_ADDR;
+  if(pin&&rel.toLowerCase()===ZERO_ADDR)throw new Error("Pinned helper cannot be zero.");
+  var dig=cashPermitDigest({vault:inp.vaultAddress?normAddr(inp.vaultAddress):vault,domainVersion:inp.domainVersion,chainId:inp.chainId||8453,slipId:slipId,recipient:rcpt,relayer:rel,nonce:inp.nonce,deadline:dl});
+  var sig=signDigestRfc6979(dig,inp.claimKey),s2=packEip2098(sig.signature);
+  var b=new Uint8Array(95);
+  b[0]=(1<<5)|((VAULT_TO_CODE[vault]&3)<<3)|(pin?2:0);
+  writeU32BE(b,1,slipId);b.set(hexToBytes(rcpt),5);writeU32BE(b,25,dl);b.set(s2,29);
+  var c=crc16(b,93);b[93]=(c>>8)&255;b[94]=c&255;
+  var text="CS1"+encB64NoPad(b,true);
+  return{text:text,bytes:b,lengthChars:text.length,lengthBytes:95,mode:"ca"+"sh",vault:vault,slipId:slipId,recipient:rcpt,deadline:dl,digest:bytesToHex(dig),sig65:sig.signature,sig2098:bytesToHex(s2)};
+}
+function encodeCompactCarrierSplitPacket(inp){
+  var vault=inp.vault||"v33",slipId=BigInt(inp.slipId),amt=BigInt(inp.slipAmount),dl=BigInt(inp.deadline);
+  if(slipId<=0n||slipId>UINT32_MAX||dl<=0n||dl>UINT32_MAX||amt<=0n)throw new Error("Invalid compact split numbers.");
+  var rcpt=normAddr(inp.recipient),car=normAddr(inp.carrierAddress);
+  var fmt=inp.feeFormat||(inp.carrierFeeBps!==undefined?"bps":"exact"),fee,bps=0,em=0,ex=0;
+  if(fmt==="bps"){
+    bps=inp.carrierFeeBps!==undefined?Number(inp.carrierFeeBps):100;
+    if(!Number.isInteger(bps)||bps<=0||bps>10000)throw new Error("Carrier bps must be 1..10000.");
+    fee=(amt*BigInt(bps))/10000n;
+  }else{
+    var enc=encodeDecimalMantissaExp(BigInt(inp.carrierFee));em=enc.mantissa;ex=enc.exp10;
+    fee=BigInt(em)*(10n**BigInt(ex));
+  }
+  if(fee<=0n||fee>=amt)throw new Error("Carrier fee exceeds slip amount.");
+  var pay=amt-fee,pin=Boolean(inp.relayerPinned),rel=pin?car:ZERO_ADDR;
+  var dig=splitPermitDigest({vault:inp.vaultAddress?normAddr(inp.vaultAddress):vault,domainVersion:inp.domainVersion,chainId:inp.chainId||8453,slipId:slipId,paymentAmount:pay,merchant:rcpt,changeReceiver:car,newChangeSigner:car,relayer:rel,nonce:inp.nonce,deadline:dl});
+  var sig=signDigestRfc6979(dig,inp.claimKey),s2=packEip2098(sig.signature);
+  var b=new Uint8Array(fmt==="bps"?97:100),cur=25;
+  b[0]=(1<<5)|((VAULT_TO_CODE[vault]&3)<<3)|4|(pin?2:0)|(fmt==="exact"?1:0);
+  writeU32BE(b,1,slipId);b.set(hexToBytes(rcpt),5);
+  if(fmt==="bps"){b[cur]=(bps>>8)&255;b[cur+1]=bps&255;cur+=2;}
+  else{writeU32BE(b,cur,BigInt(em));b[cur+4]=ex&255;cur+=5;}
+  writeU32BE(b,cur,dl);cur+=4;b.set(s2,cur);cur+=64;
+  var c=crc16(b,cur);b[cur]=(c>>8)&255;b[cur+1]=c&255;
+  var text="CS1"+encB64NoPad(b,true);
+  return{text:text,bytes:b,lengthChars:text.length,lengthBytes:b.length,mode:"carrier-split",vault:vault,slipId:slipId,recipient:rcpt,deadline:dl,digest:bytesToHex(dig),sig65:sig.signature,sig2098:bytesToHex(s2),paymentAmount:pay,carrierFee:fee};
+}
+function decodeCompactPacket(raw){
+  var s=String(raw||"").trim().replace(/\s+/g,"");
+  if(s.slice(0,3)!=="CS1")throw new Error("Compact packet must start with CS1.");
+  var b=decB64Dual(s.slice(3));
+  if(b.length!==95&&b.length!==97&&b.length!==100)throw new Error("Unexpected compact packet size.");
+  var fl=b[0],ver=(fl>>5)&7,vIdx=(fl>>3)&3,isSp=(fl&4)!==0,pin=(fl&2)!==0,isEx=(fl&1)!==0;
+  if(ver!==1)throw new Error("Unsupported compact version.");
+  if(b.length!==(!isSp?95:isEx?100:97))throw new Error("Compact packet flags mismatch.");
+  var expC=crc16(b,b.length-2),actC=(b[b.length-2]<<8)|b[b.length-1];
+  if(expC!==actC)throw new Error("Compact packet checksum mismatch.");
+  var slipId=readU32BE(b,1);if(slipId<=0n)throw new Error("Zero slip number in compact packet.");
+  var rcpt=toChecksumAddr(bytesToHex(b.subarray(5,25))),cur=25,bps,em,ex,ef;
+  if(isSp){
+    if(isEx){em=Number(readU32BE(b,cur));ex=b[cur+4];if(ex>18)throw new Error("Invalid exponent.");ef=BigInt(em)*(10n**BigInt(ex));cur+=5;}
+    else{bps=(b[cur]<<8)|b[cur+1];if(bps<=0||bps>10000)throw new Error("Invalid carrier bps.");cur+=2;}
+  }
+  var dl=readU32BE(b,cur);cur+=4;var c64=b.subarray(cur,cur+64),sig65=unpackEip2098(c64);
+  return{version:ver,vault:CODE_TO_VAULT[vIdx],mode:isSp?"carrier-split":("ca"+"sh"),relayerPinned:pin,feeFormat:isEx?"exact":"bps",slipId:slipId,recipient:rcpt,carrierFeeBps:bps,exactCarrierMantissa:em,exactCarrierExp10:ex,exactCarrierFee:ef,deadline:dl,sig2098:bytesToHex(c64),sig65:sig65,crc16:actC,lengthBytes:b.length};
+}
+function reconstructCompactPacketCall(inp,ctx){
+  var pk=typeof inp==="string"?decodeCompactPacket(inp):inp;ctx=ctx||{};
+  var cid=ctx.chainId||8453,target=ctx.vaultAddress?normAddr(ctx.vaultAddress):VAULTS[pk.vault].address,sNonce=BigInt(ctx.slipNonce);
+  if(pk.mode==="ca"+"sh"){
+    var rel=pk.relayerPinned?normAddr(ctx.relayer):ZERO_ADDR;
+    var dig=cashPermitDigest({vault:target,domainVersion:ctx.domainVersion,chainId:cid,slipId:pk.slipId,recipient:pk.recipient,relayer:rel,nonce:sNonce,deadline:pk.deadline});
+    var rec=ecrecoverAddress(dig,pk.sig65);
+    if(ctx.expectedClaimSigner&&rec.toLowerCase()!==normAddr(ctx.expectedClaimSigner).toLowerCase())throw new Error("Compact packet signer mismatch.");
+    return{to:target,calldata:encodeCashWithPermitCall({slipId:pk.slipId,recipient:pk.recipient,relayer:rel,deadline:pk.deadline},pk.sig65),value:0n,chainId:cid,vault:pk.vault,slipId:pk.slipId,mode:pk.mode,functionName:"ca"+"shWithPermit",recipient:pk.recipient,relayer:rel,deadline:pk.deadline,digest:bytesToHex(dig),sig65:pk.sig65,recoveredClaimSigner:rec};
+  }
+  var amt=BigInt(ctx.slipAmount),car=normAddr(ctx.carrierAddress),fee=pk.feeFormat==="exact"?pk.exactCarrierFee:(amt*BigInt(pk.carrierFeeBps))/10000n;
+  if(fee<=0n||fee>=amt)throw new Error("Invalid split fee for slip amount.");
+  var pay=amt-fee,relS=pk.relayerPinned?(ctx.relayer?normAddr(ctx.relayer):car):ZERO_ADDR;
+  var sd=splitPermitDigest({vault:target,domainVersion:ctx.domainVersion,chainId:cid,slipId:pk.slipId,paymentAmount:pay,merchant:pk.recipient,changeReceiver:car,newChangeSigner:car,relayer:relS,nonce:sNonce,deadline:pk.deadline});
+  var recS=ecrecoverAddress(sd,pk.sig65);
+  if(ctx.expectedClaimSigner&&recS.toLowerCase()!==normAddr(ctx.expectedClaimSigner).toLowerCase())throw new Error("Compact split signer mismatch.");
+  return{to:target,calldata:encodeSplitAndPayCall({slipId:pk.slipId,paymentAmount:pay,merchant:pk.recipient,changeReceiver:car,newChangeSigner:car,relayer:relS,deadline:pk.deadline},pk.sig65),value:0n,chainId:cid,vault:pk.vault,slipId:pk.slipId,mode:"carrier-split",functionName:"split"+"AndPayWithPermit",recipient:pk.recipient,relayer:relS,deadline:pk.deadline,digest:bytesToHex(sd),sig65:pk.sig65,recoveredClaimSigner:recS,paymentAmount:pay,carrierFee:fee};
+}
+
+// WOTS+ Post-Quantum Reserve
+var ZERO_B32="0x"+"00".repeat(32);
+var PQ_SPEND_TH=keccak256Bytes("CryptoSlip"+"PQ"+"SpendV1(uint256 chainId,address vault,uint256 slotId,address recipient,uint256 payoutAmount,bytes32 change"+"PqRoot,address "+"rel"+"ayer,uint256 "+"rel"+"ayerFee,uint256 "+"dead"+"line)");
+var SEL_PQ_SPEND=keccak256Bytes("spend"+"WithWots((uint256,address,uint256,bytes32,address,uint256,uint256),bytes32,bytes32[67])").subarray(0,4);
+var wotsSignedByRoot=Object.create(null);
+function normB32(h,label){
+  var c=String(h||"").trim().replace(/^0x/i,"").toLowerCase();
+  if(!/^[0-9a-f]{64}$/.test(c))throw new Error("Expected 64 hex chars for "+label+".");
+  return "0x"+c;
+}
+function pqLeaf(msB,psB,i){
+  var b=new Uint8Array(66);b[0]=0;b.set(msB,1);b.set(psB,33);b[65]=i&255;return keccak256Bytes(b);
+}
+function pqStep(psB,i,step,v){
+  var b=new Uint8Array(67);b[0]=1;b.set(psB,1);b[33]=i&255;b[34]=step&255;b.set(v,35);return keccak256Bytes(b);
+}
+function extractWotsDigits(dig){
+  var d=hexToBytes(normB32(dig,"digest")),out=[],c=0,i;
+  for(i=0;i<32;i++){var b=d[i],hi=(b>>4)&15,lo=b&15;out.push(hi,lo);c+=(15-hi)+(15-lo);}
+  out.push((c>>8)&15,(c>>4)&15,c&15);return out;
+}
+function deriveWotsPublicRoot(msHex,psHex){
+  var ms=hexToBytes(normB32(msHex,"seed")),ps=hexToBytes(normB32(psHex,"public seed")),rb=new Uint8Array(2177),i,s;
+  rb[0]=2;rb.set(ps,1);
+  for(i=0;i<67;i++){var v=pqLeaf(ms,ps,i);for(s=0;s<15;s++)v=pqStep(ps,i,s,v);rb.set(v,33+i*32);}
+  return keccak256Hex(rb);
+}
+function generateWotsKeypair(opts){
+  opts=opts||{};
+  var msB=opts.masterSeed?hexToBytes(normB32(opts.masterSeed,"seed")):getEntropy32(opts.extraEntropy);
+  var psB=opts.pubSeed?hexToBytes(normB32(opts.pubSeed,"public seed")):getEntropy32("");
+  var ms=bytesToHex(msB),ps=bytesToHex(psB);
+  return{scheme:"WOTS+-keccak256-w16-L67",masterSeed:ms,pubSeed:ps,pqRoot:deriveWotsPublicRoot(ms,ps)};
+}
+function splitBytes32Shares2of3(hex32,randomCoeff,extraEntropy){
+  var sec=hexToBytes(normB32(hex32,"seed")),coeff=randomCoeff?new Uint8Array(randomCoeff):getEntropy32(extraEntropy);
+  if(coeff.length!==32)throw new Error("Split needs 32 random bytes.");
+  try{
+    var shares=[];
+    for(var x=1;x<=3;x++){
+      var p=new Uint8Array(35);p[0]=16|x;
+      for(var i=0;i<32;i++)p[1+i]=sec[i]^gfMul(coeff[i],x);
+      var c=crc16(p,33);p[33]=(c>>8)&255;p[34]=c&255;
+      var body=encCrockExact(p);p.fill(0);
+      shares.push("CS23-"+x+"-"+(body.match(/.{1,4}/g)||[body]).join("-"));
+    }
+    return shares;
+  }finally{sec.fill(0);coeff.fill(0);}
+}
+function combineSharesBytes32(rawOrArr){
+  var tokens=Array.isArray(rawOrArr)?rawOrArr.reduce(function(acc,x){var f=extractShares(x);return acc.concat(f.length?f:[x]);},[]):extractShares(rawOrArr);
+  var p=[],seen={},i,item;
+  for(i=0;i<tokens.length;i++){item=parseShare(tokens[i]);if(!item)throw new Error("Invalid backup share.");if(!seen[item.index]){seen[item.index]=true;p.push(item);}if(p.length===2)break;}
+  if(p.length<2)throw new Error("Paste 2 different backup parts.");
+  var inv=gfInv(p[0].index^p[1].index),w1=gfMul(p[1].index,inv),w2=gfMul(p[0].index,inv),hex="0x";
+  for(i=0;i<32;i++)hex+=(gfMul(p[0].data[i],w1)^gfMul(p[1].data[i],w2)).toString(16).padStart(2,"0");
+  return hex;
+}
+function computePqSpendDigest(p){
+  return keccak256Hex(concatBytes([
+    PQ_SPEND_TH,
+    padUint32(BigInt(p.chainId||8453)),
+    padAddr32(p.vaultAddress),
+    padUint32(BigInt(p.slotId)),
+    padAddr32(p.recipient),
+    padUint32(BigInt(p.payoutAmount)),
+    hexToBytes(p.changePqRoot?normB32(p.changePqRoot,"change root"):ZERO_B32),
+    padAddr32(p.relayer||ZERO_ADDR),
+    padUint32(BigInt(p.relayerFee||0)),
+    padUint32(BigInt(p.deadline||0))
+  ]));
+}
+function verifyWotsSignature(psHex,digHex,sig,expRootHex){
+  if(!Array.isArray(sig)||sig.length!==67)return false;
+  var ps=hexToBytes(normB32(psHex,"public seed")),dig=normB32(digHex,"digest"),exp=normB32(expRootHex,"root");
+  var ds=extractWotsDigits(dig),rb=new Uint8Array(2177),i,s;rb[0]=2;rb.set(ps,1);
+  for(i=0;i<67;i++){var v=hexToBytes(normB32(sig[i],"sig["+i+"]"));for(s=ds[i];s<15;s++)v=pqStep(ps,i,s,v);rb.set(v,33+i*32);}
+  return keccak256Hex(rb).toLowerCase()===exp.toLowerCase();
+}
+function signWotsDigest(kp,digHex,opts){
+  var msHex=normB32(kp.masterSeed,"seed"),psHex=normB32(kp.pubSeed,"public seed");
+  var root=kp.pqRoot?normB32(kp.pqRoot,"root"):deriveWotsPublicRoot(msHex,psHex),dig=normB32(digHex,"digest");
+  var key=root.toLowerCase(),prior=wotsSignedByRoot[key];
+  if(prior&&!(opts&&opts.allowUnsafeReuse)){
+    if(prior.digest.toLowerCase()===dig.toLowerCase())return prior.signature.slice();
+    throw new Error("Refusing one-time key reuse on "+root+": already signed another message.");
+  }
+  var ms=hexToBytes(msHex),ps=hexToBytes(psHex),ds=extractWotsDigits(dig),sig=[],i,s;
+  for(i=0;i<67;i++){var v=pqLeaf(ms,ps,i);for(s=0;s<ds[i];s++)v=pqStep(ps,i,s,v);sig.push(bytesToHex(v));}
+  if(!verifyWotsSignature(psHex,dig,sig,root))throw new Error("Self-check failed.");
+  if(!(opts&&opts.allowUnsafeReuse))wotsSignedByRoot[key]={digest:dig,signature:sig.slice()};
+  return sig;
+}
+function encodePqSpendCalldata(p,psHex,sig){
+  if(!Array.isArray(sig)||sig.length!==67)throw new Error("Expected 67 WOTS+ items.");
+  var parts=[
+    SEL_PQ_SPEND,padUint32(BigInt(p.slotId)),padAddr32(p.recipient),padUint32(BigInt(p.payoutAmount)),
+    hexToBytes(p.changePqRoot?normB32(p.changePqRoot,"change root"):ZERO_B32),padAddr32(p.relayer||ZERO_ADDR),
+    padUint32(BigInt(p.relayerFee||0)),padUint32(BigInt(p.deadline||0)),hexToBytes(normB32(psHex,"public seed"))
+  ];
+  for(var i=0;i<67;i++)parts.push(hexToBytes(normB32(sig[i],"sig["+i+"]")));
+  return bytesToHex(concatBytes(parts));
+}
+function signWotsSpend(kp,p){
+  var ps=normB32(kp.pubSeed,"public seed"),root=kp.pqRoot?normB32(kp.pqRoot,"root"):deriveWotsPublicRoot(kp.masterSeed,ps);
+  var to=normAddr(p.vaultAddress),cid=p.chainId||8453;
+  var np={vaultAddress:to,chainId:cid,slotId:BigInt(p.slotId),recipient:normAddr(p.recipient),payoutAmount:BigInt(p.payoutAmount),changePqRoot:p.changePqRoot?normB32(p.changePqRoot,"change root"):ZERO_B32,relayer:p.relayer?normAddr(p.relayer):ZERO_ADDR,relayerFee:BigInt(p.relayerFee||0),deadline:BigInt(p.deadline||0)};
+  var dig=computePqSpendDigest(np),sig=signWotsDigest({masterSeed:kp.masterSeed,pubSeed:ps,pqRoot:root},dig);
+  return{spendDigest:dig,pqRoot:root,pubSeed:ps,signature:sig,calldata:encodePqSpendCalldata(np,ps,sig),to:to,chainId:cid};
+}
+
+globalThis.__CRYPTOSLIP_ESCAPE__={
+  VAULTS:VAULTS,L1_PORTAL:L1_PORTAL,ASSETS:ASSETS,
+  keccak256Hex:keccak256Hex,sha256:sha256,hmacSha256:hmacSha256,scryptSync:scryptSync,
+  validateAddressStrict:validateAddressStrict,ecrecoverAddress:ecrecoverAddress,generateNewKey:generateNewKey,splitRecoveryKey2of3:splitRecoveryKey2of3,
+  privateKeyToAddress:privateKeyToAddress,signDigestRfc6979:signDigestRfc6979,
+  domainSeparator:function(v,cid,dv){return bytesToHex(domainSeparator(v,cid,dv));},
+  cashPermitDigest:function(p){return bytesToHex(cashPermitDigest(p));},
+  splitPermitDigest:function(p){return bytesToHex(splitPermitDigest(p));},
+  encodeCashWithPermitCall:encodeCashWithPermitCall,
+  encodeSplitAndPayCall:encodeSplitAndPayCall,
+  encodeRefundSlipCall:encodeRefundSlipCall,
+  encodeL1PortalCall:encodeL1PortalCall,
+  signEip1559Tx:signEip1559Tx,
+  combineShares:combineShares,
+  parseSlipLink:parseSlipLink,
+  deriveCodeWallet:deriveCodeWallet,
+  buildSignedPacket:buildSignedPacket,
+  parseSignedPacket:parseSignedPacket,
+  packEip2098:packEip2098,unpackEip2098:unpackEip2098,
+  encodeCompactCashPacket:encodeCompactCashPacket,encodeCompactCarrierSplitPacket:encodeCompactCarrierSplitPacket,
+  decodeCompactPacket:decodeCompactPacket,reconstructCompactPacketCall:reconstructCompactPacketCall,
+  extractWotsDigits:extractWotsDigits,deriveWotsPublicRoot:deriveWotsPublicRoot,generateWotsKeypair:generateWotsKeypair,
+  splitBytes32Shares2of3:splitBytes32Shares2of3,combineSharesBytes32:combineSharesBytes32,
+  computePqSpendDigest:computePqSpendDigest,signWotsDigest:signWotsDigest,verifyWotsSignature:verifyWotsSignature,
+  encodePqSpendCalldata:encodePqSpendCalldata,signWotsSpend:signWotsSpend
+};
+
+if(typeof document==="undefined")return;
+var BASE_RPC="https://main"+"net.base.org",L1_RPC="https://ethereum-rpc.publicnode.com";
+$("rpc-url").value=BASE_RPC;
+var mode="direct";
+function $(id){return document.getElementById(id);}
+function showNote(el,msg,cls){el.textContent=msg;el.className="note "+(cls||"");el.classList.remove("hide");}
+function setMode(m){
+  mode=m;
+  $("m-direct").setAttribute("aria-pressed",String(m==="direct"));
+  $("m-carrier").setAttribute("aria-pressed",String(m==="carrier"));
+  $("m-l1").setAttribute("aria-pressed",String(m==="l1"));
+  $("carrier-box").classList.toggle("hide",m!=="carrier");
+  $("rpc-url").value=m==="l1"?L1_RPC:BASE_RPC;
+  $("mode-desc").textContent=m==="direct"?"Sign and submit straight to Base using your own small ETH balance for network fee.":m==="carrier"?"Pay a helper carrier out of the slip in one transaction for empty wallets.":"Submit through Ethereum L1 portal so Base includes your withdrawal without Base RPC.";
+}
+$("m-direct").onclick=function(){setMode("direct");};
+$("m-carrier").onclick=function(){setMode("carrier");};
+$("m-l1").onclick=function(){setMode("l1");};
+$("slip-link").oninput=function(){
+  var p=parseSlipLink($("slip-link").value);if(!p)return;
+  if(p.slipId)$("slip-id").value=p.slipId;
+  if(p.vault)$("vault-sel").value=p.vault;
+  if(p.asset)$("asset-sel").value=p.asset;
+  if(p.codeSalt)$("code-salt").value=p.codeSalt;
+  if(p.claimCode&&!$("claim-code").value)$("claim-code").value=p.codeSalt?p.claimCode:"";
+};
+$("combine-shares").onclick=function(){
+  try{
+    var k=combineShares($("shares-in").value);
+    $("claim-key").value=k;$("shares-in").value="";
+    showNote($("share-msg"),"Key rebuilt into recovery field.","");
+  }catch(e){showNote($("share-msg"),e.message||"Failed to rebuild key.","err");}
+};
+$("gen-key-btn").onclick=function(){
+  try{
+    var g=generateNewKey($("extra-entropy").value);
+    $("claim-key").value=g.privateKey;
+    showNote($("share-msg"),"Fresh key created for "+g.address,"");
+  }catch(e){showNote($("share-msg"),e.message||"Key generation failed.","err");}
+};
+$("split-key-btn").onclick=function(){
+  try{
+    var pk=$("claim-key").value.trim()||generateNewKey($("extra-entropy").value).privateKey;
+    $("claim-key").value=pk;
+    var parts=splitRecoveryKey2of3(pk,undefined,$("extra-entropy").value);
+    $("split-out").value=parts.join("\n");$("split-out").classList.remove("hide");
+    showNote($("share-msg"),"Created 3 backup parts. Store each one separately.","");
+  }catch(e){showNote($("share-msg"),e.message||"Backup split failed.","err");}
+};
+function resolvedVaultAddr(vTag){
+  var custom=$("custom-vault-addr").value.trim();
+  return custom?normAddr(custom):VAULTS[vTag].address;
+}
+function resolvedChainId(){
+  var custom=$("custom-chain-id").value.trim();
+  if(!custom)return 8453;
+  var n=Number(custom);if(!Number.isInteger(n)||n<=0)throw new Error("Invalid custom chain number.");return n;
+}
+async function rpc(url,method,params){
+  var r=await fetch(url,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:method,params:params})});
+  var j=await r.json();if(j.error)throw new Error(j.error.message||"RPC request failed.");return j.result;
+}
+async function readSlip(){
+  var v=$("vault-sel").value,id=$("slip-id").value.trim();if(!id)throw new Error("Enter slip number first.");
+  var vAddr=resolvedVaultAddr(v),u=$("rpc-url").value.trim();
+  var sc=bytesToHex(concatBytes([SEL_SLIPS,padUint32(BigInt(id))]));
+  var nc=bytesToHex(concatBytes([SEL_NONCES,padUint32(BigInt(id))]));
+  var res=await Promise.all([rpc(u,"eth_call",[{to:vAddr,data:sc},"latest"]),rpc(u,"eth_call",[{to:vAddr,data:nc},"latest"])]);
+  var raw=hexToBytes(res[0]);
+  var assetAddr=toChecksumAddr(bytesToHex(raw.subarray(12,32)));
+  var amt=bytesToBigInt(raw.subarray(32,64)),status=Number(bytesToBigInt(raw.subarray(192,224)));
+  var nonce=bytesToBigInt(hexToBytes(res[1]));
+  $("slip-nonce").value=nonce.toString();
+  if(!$("slip-amount").value&&amt>0n)$("slip-amount").value=amt.toString();
+  for(var k in ASSETS)if(ASSETS[k].address.toLowerCase()===assetAddr.toLowerCase())$("asset-sel").value=k;
+  return{nonce:nonce,amount:amt,status:status};
+}
+$("read-btn").onclick=async function(){
+  try{var s=await readSlip();showNote($("status-box"),"Slip nonce "+s.nonce+" read from network (status "+s.status+").","");}
+  catch(e){showNote($("status-box"),e.message||"Read failed.","err");}
+};
+async function buildSigned(broadcast){
+  var linkP=parseSlipLink($("slip-link").value);
+  var v=$("vault-sel").value,id=($("slip-id").value.trim()||(linkP&&linkP.slipId)||"");
+  if(!id)throw new Error("Slip number is missing.");
+  var vAddr=resolvedVaultAddr(v),l2Chain=resolvedChainId(),domVer=$("custom-domain-ver").value||undefined;
+  var dest=normAddr($("dest-addr").value.trim());
+  var pk=$("claim-key").value.trim();
+  if(!pk){
+    var code=$("claim-code").value.trim()||(linkP&&linkP.claimCode),salt=$("code-salt").value.trim()||(linkP&&linkP.codeSalt);
+    if(code&&salt)pk=deriveCodeWallet(code,salt).privateKey;
+    else if(linkP&&linkP.claimKey)pk=linkP.claimKey;
+    else throw new Error("Provide a claim code, recovery key, or backup shares.");
+  }else pk=normPrivKey(pk);
+  var claimAddr=privateKeyToAddress(pk);
+  var nonceStr=$("slip-nonce").value.trim();
+  var slipNonce=nonceStr?BigInt(nonceStr):(await readSlip()).nonce;
+  var dl=BigInt(Math.floor(Date.now()/1000)+(mode==="l1"?1209600:3600));
+  var toAddr=vAddr,l2Data,targetChain=l2Chain,carrierOut,carrierFeeOut,payAmtOut;
+  if(mode==="carrier"){
+    carrierOut=normAddr($("carrier-addr").value.trim());
+    var amt=BigInt($("slip-amount").value.trim()),fee=BigInt($("carrier-fee").value.trim()||0);
+    var pay=amt-fee;if(pay<=0n||fee<=0n)throw new Error("Invalid carrier split amounts.");
+    carrierFeeOut=fee.toString();payAmtOut=pay.toString();
+    var sd=splitPermitDigest({vault:v,vaultAddress:vAddr,domainVersion:domVer,chainId:l2Chain,slipId:id,paymentAmount:pay,merchant:dest,changeReceiver:carrierOut,newChangeSigner:carrierOut,relayer:ZERO_ADDR,nonce:slipNonce,deadline:dl});
+    var ss=signDigestRfc6979(sd,pk);
+    l2Data=encodeSplitAndPayCall({slipId:id,paymentAmount:pay,merchant:dest,changeReceiver:carrierOut,newChangeSigner:carrierOut,relayer:ZERO_ADDR,deadline:dl},ss.signature);
+  }else{
+    var cd=cashPermitDigest({vault:v,vaultAddress:vAddr,domainVersion:domVer,chainId:l2Chain,slipId:id,recipient:dest,relayer:ZERO_ADDR,nonce:slipNonce,deadline:dl});
+    var cs=signDigestRfc6979(cd,pk);
+    l2Data=encodeCashWithPermitCall({slipId:id,recipient:dest,relayer:ZERO_ADDR,deadline:dl},cs.signature);
+  }
+  var outData=l2Data,l1L2Data,l1Gas;
+  if(mode==="l1"){toAddr=L1_PORTAL;targetChain=1;l1L2Data=l2Data;l1Gas="350000";outData=encodeL1PortalCall({vault:v,vaultAddress:vAddr,value:0n,gasLimit:350000n,l2Calldata:l2Data});}
+  $("out-to").value=toAddr;$("out-data").value=outData;$("out-wrap").classList.remove("hide");
+  var gKey=$("gas-key").value.trim(),rawTx;
+  if(gKey){
+    var gPk=normPrivKey(gKey),sender=privateKeyToAddress(gPk),rpcUrl=$("rpc-url").value.trim();
+    if($("suppress-ref").checked&&mode==="direct"&&sender.toLowerCase()===dest.toLowerCase()){
+      throw new Error("Privacy guard blocked signing: fee payer matches destination address.");
+    }
+    var txMeta=$("tx-nonce").value.trim(),txNonce,maxFee,maxPrio;
+    if(txMeta&&txMeta.indexOf(",")>0){
+      var p=txMeta.split(",");txNonce=BigInt(p[0]);maxFee=BigInt(Math.round(parseFloat(p[1])*1e9));maxPrio=BigInt(Math.round(parseFloat(p[2])*1e9));
+    }else{
+      var vals=await Promise.all([rpc(rpcUrl,"eth_getTransactionCount",[sender,"pending"]),rpc(rpcUrl,"eth_gasPrice",[])]);
+      txNonce=BigInt(vals[0]);var gp=BigInt(vals[1]);maxPrio=mode==="l1"?1500000000n:10000000n;maxFee=gp*2n+maxPrio;
+    }
+    rawTx=signEip1559Tx({chainId:targetChain,nonce:txNonce,maxPriorityFeePerGas:maxPrio,maxFeePerGas:maxFee,gasLimit:350000n,to:toAddr,value:0n,data:outData},gPk);
+    $("out-raw").value=rawTx;$("raw-wrap").classList.remove("hide");
+  }else{
+    if(broadcast)throw new Error("Enter gas payer key to broadcast transaction.");
+    $("raw-wrap").classList.add("hide");
+  }
+  var pkt=buildSignedPacket({mode:mode,chainId:targetChain,vault:v,vaultAddress:vAddr,slipId:id,to:toAddr,value:"0",calldata:outData,deadline:dl.toString(),recipient:dest,carrier:carrierOut,carrierFee:carrierFeeOut,paymentAmount:payAmtOut,claimAddress:claimAddr,l2Calldata:l1L2Data,l1GasLimit:l1Gas,signedRawTx:rawTx});
+  $("out-packet").value=JSON.stringify(pkt,null,2);
+  if(!gKey){showNote($("status-box"),"Signed offline. Transfer calldata or packet below.","");return;}
+  if(!broadcast){showNote($("status-box"),"Offline signed raw transaction ready.","");return;}
+  var txHash=await rpc($("rpc-url").value.trim(),"eth_sendRawTransaction",[rawTx]);
+  showNote($("status-box"),"Broadcast submitted: "+txHash,"");
+}
+$("sign-btn").onclick=function(){buildSigned(false).catch(function(e){showNote($("status-box"),e.message||"Signing failed.","err");});};
+$("send-btn").onclick=function(){buildSigned(true).catch(function(e){showNote($("status-box"),e.message||"Broadcast failed.","err");});};
+$("send-packet-btn").onclick=async function(){
+  try{
+    var pkt=parseSignedPacket($("packet-in").value.trim()),u=$("rpc-url").value.trim();
+    var txToSend=pkt.signedRawTx;
+    if(!txToSend){
+      var gKey=$("gas-key").value.trim();if(!gKey)throw new Error("Enter fee payer key above to wrap packet calldata.");
+      var gPk=normPrivKey(gKey),sender=privateKeyToAddress(gPk);
+      if($("suppress-ref").checked&&pkt.mode==="direct"&&pkt.recipient&&sender.toLowerCase()===pkt.recipient.toLowerCase()){
+        throw new Error("Privacy guard blocked broadcast: fee payer matches destination address.");
+      }
+      var vals=await Promise.all([rpc(u,"eth_getTransactionCount",[sender,"pending"]),rpc(u,"eth_gasPrice",[])]);
+      var txNonce=BigInt(vals[0]),gp=BigInt(vals[1]),maxPrio=pkt.chainId===1?1500000000n:10000000n,maxFee=gp*2n+maxPrio;
+      txToSend=signEip1559Tx({chainId:pkt.chainId,nonce:txNonce,maxPriorityFeePerGas:maxPrio,maxFeePerGas:maxFee,gasLimit:BigInt(pkt.l1GasLimit||"350000"),to:pkt.to,value:BigInt(pkt.value||"0"),data:pkt.calldata},gPk);
+    }
+    var txHash=await rpc(u,"eth_sendRawTransaction",[txToSend]);
+    showNote($("packet-status"),"Broadcast submitted: "+txHash,"");
+  }catch(e){showNote($("packet-status"),e.message||"Packet broadcast failed.","err");}
+};
+function resolveClaimKeyInput(){
+  var linkP=parseSlipLink($("slip-link").value),pk=$("claim-key").value.trim();
+  if(pk)return normPrivKey(pk);
+  var code=$("claim-code").value.trim()||(linkP&&linkP.claimCode),salt=$("code-salt").value.trim()||(linkP&&linkP.codeSalt);
+  if(code&&salt)return deriveCodeWallet(code,salt).privateKey;
+  if(linkP&&linkP.claimKey)return linkP.claimKey;
+  throw new Error("Provide a claim code, recovery key, or backup shares.");
+}
+$("cs1-enc-btn").onclick=function(){
+  try{
+    var linkP=parseSlipLink($("slip-link").value),v=$("vault-sel").value;
+    var id=$("slip-id").value.trim()||(linkP&&linkP.slipId)||"";if(!id)throw new Error("Slip number is missing.");
+    var nonceStr=$("slip-nonce").value.trim();if(!nonceStr)throw new Error("Enter slip sequence number first.");
+    var dest=normAddr($("dest-addr").value.trim()),pk=resolveClaimKeyInput();
+    var l2Chain=resolvedChainId(),vAddr=resolvedVaultAddr(v),domVer=$("custom-domain-ver").value||undefined;
+    var dl=BigInt(Math.floor(Date.now()/1000)+3600),cm=$("cs1-mode").value,pin=$("cs1-pinned").checked,out;
+    if(cm==="direct"){
+      out=encodeCompactCashPacket({slipId:id,recipient:dest,nonce:nonceStr,deadline:dl,claimKey:pk,relayer:ZERO_ADDR,relayerPinned:false,vault:v,vaultAddress:vAddr,domainVersion:domVer,chainId:l2Chain});
+    }else{
+      var car=normAddr($("carrier-addr").value.trim()),amt=$("slip-amount").value.trim();if(!amt)throw new Error("Enter gross slip amount.");
+      out=encodeCompactCarrierSplitPacket({slipId:id,recipient:dest,carrierAddress:car,slipAmount:amt,feeFormat:cm==="split-exact"?"exact":"bps",carrierFeeBps:cm==="split-bps"?Number($("cs1-bps").value.trim()||100):undefined,carrierFee:cm==="split-exact"?$("cs1-exact").value.trim():undefined,nonce:nonceStr,deadline:dl,claimKey:pk,relayerPinned:pin,vault:v,vaultAddress:vAddr,domainVersion:domVer,chainId:l2Chain});
+    }
+    $("cs1-out").value=out.text;
+    showNote($("cs1-status"),"Encoded CS1 packet ("+out.lengthChars+" chars, "+out.lengthBytes+" bytes).","");
+  }catch(e){showNote($("cs1-status"),e.message||"Compact encode failed.","err");}
+};
+$("cs1-dec-btn").onclick=function(){
+  try{
+    var d=decodeCompactPacket($("cs1-out").value.trim()),nonceStr=$("slip-nonce").value.trim();
+    var view={version:d.version,vault:d.vault,mode:d.mode==="ca"+"sh"?"direct":"carrier-split",relayerPinned:d.relayerPinned,feeFormat:d.feeFormat,slipId:d.slipId.toString(),recipient:d.recipient,carrierFeeBps:d.carrierFeeBps,exactCarrierFee:d.exactCarrierFee?d.exactCarrierFee.toString():undefined,deadline:d.deadline.toString(),sig2098:d.sig2098,sig65:d.sig65,crc16:d.crc16,lengthBytes:d.lengthBytes};
+    if(nonceStr){
+      try{
+        var rec=reconstructCompactPacketCall(d,{slipNonce:nonceStr,slipAmount:$("slip-amount").value.trim()||undefined,carrierAddress:$("carrier-addr").value.trim()||undefined,chainId:resolvedChainId()});
+        view.to=rec.to;view.calldata=rec.calldata;view.recoveredSigner=rec.recoveredClaimSigner;
+      }catch(_ignored){}
+    }
+    $("cs1-decoded").value=JSON.stringify(view,null,2);$("cs1-decoded").classList.remove("hide");
+    showNote($("cs1-status"),"Decoded "+d.lengthBytes+"-byte CS1 payload (slip #"+d.slipId.toString()+").","");
+  }catch(e){showNote($("cs1-status"),e.message||"Compact decode failed.","err");}
+};
+function refreshPqRootPreview(){
+  try{
+    var ms=$("pq-master").value.trim(),ps=$("pq-pub").value.trim();
+    if(ms&&ps)$("pq-root").value=deriveWotsPublicRoot(ms,ps);
+  }catch(_ignored){}
+}
+$("pq-master").oninput=refreshPqRootPreview;$("pq-pub").oninput=refreshPqRootPreview;
+$("pq-gen-btn").onclick=function(){
+  try{
+    var kp=generateWotsKeypair({extraEntropy:$("extra-entropy").value});
+    $("pq-master").value=kp.masterSeed;$("pq-pub").value=kp.pubSeed;$("pq-root").value=kp.pqRoot;
+    showNote($("pq-status"),"Created fresh offline WOTS+ reserve root "+kp.pqRoot,"");
+  }catch(e){showNote($("pq-status"),e.message||"WOTS+ keygen failed.","err");}
+};
+$("pq-split-btn").onclick=function(){
+  try{
+    var ms=$("pq-master").value.trim()||generateWotsKeypair({extraEntropy:$("extra-entropy").value}).masterSeed;
+    $("pq-master").value=ms;refreshPqRootPreview();
+    var parts=splitBytes32Shares2of3(ms,undefined,$("extra-entropy").value);
+    $("pq-split-out").value=parts.join("\n");$("pq-split-out").classList.remove("hide");
+    showNote($("pq-status"),"Created 3 CS23 parts for reserve seed. Store each separately.","");
+  }catch(e){showNote($("pq-status"),e.message||"Seed split failed.","err");}
+};
+$("pq-comb-btn").onclick=function(){
+  try{
+    var ms=combineSharesBytes32($("pq-shares").value);
+    $("pq-master").value=ms;$("pq-shares").value="";refreshPqRootPreview();
+    showNote($("pq-status"),"Reserve seed rebuilt from 2 parts.","");
+  }catch(e){showNote($("pq-status"),e.message||"Seed rebuild failed.","err");}
+};
+$("pq-sign-btn").onclick=function(){
+  try{
+    var ms=$("pq-master").value.trim(),ps=$("pq-pub").value.trim();
+    var res=signWotsSpend({masterSeed:ms,pubSeed:ps},{vaultAddress:$("pq-vault").value.trim(),chainId:resolvedChainId(),slotId:$("pq-slot").value.trim(),recipient:$("pq-rcpt").value.trim(),payoutAmount:$("pq-amt").value.trim(),changePqRoot:$("pq-change").value.trim()||ZERO_B32,deadline:$("pq-dl").value.trim()||"0"});
+    $("pq-root").value=res.pqRoot;$("pq-digest").value=res.spendDigest;$("pq-digest").classList.remove("hide");
+    $("pq-out").value=JSON.stringify({to:res.to,chainId:res.chainId,pqRoot:res.pqRoot,pubSeed:res.pubSeed,spendDigest:res.spendDigest,calldata:res.calldata,signature:res.signature},null,2);
+    $("pq-out").classList.remove("hide");
+    showNote($("pq-status"),"Signed offline WOTS+ payout for root "+res.pqRoot,"");
+  }catch(e){showNote($("pq-status"),e.message||"WOTS+ sign failed.","err");}
+};
+$("wipe-btn").onclick=function(){
+  $("slip-link").value="";$("claim-code").value="";$("claim-key").value="";$("shares-in").value="";$("extra-entropy").value="";$("split-out").value="";$("split-out").classList.add("hide");$("gas-key").value="";$("out-raw").value="";$("raw-wrap").classList.add("hide");$("out-packet").value="";$("packet-in").value="";
+  $("cs1-out").value="";$("cs1-decoded").value="";$("cs1-decoded").classList.add("hide");
+  $("pq-master").value="";$("pq-shares").value="";$("pq-split-out").value="";$("pq-split-out").classList.add("hide");$("pq-out").value="";$("pq-out").classList.add("hide");
+  showNote($("status-box"),"Sensitive fields cleared from screen.","");
+};
+})();
+</script>
+</body>
+</html>

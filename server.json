@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.NARAProtocol/cryptoslip",
   "title": "CryptoSLIP PocketSlip MCP",
-  "description": "Bounded Base (8453) payment vouchers, Multicall3 batch payouts & HTTP 402 MCP for AI agents.",
-  "version": "1.0.4",
+  "description": "Non-custodial Base (8453) PocketSlip settlement server, Multicall3 batch payouts & HTTP 402 MCP for AI agents.",
+  "version": "1.1.0",
   "websiteUrl": "https://slip.naraprotocol.io",
   "repository": {
     "url": "https://github.com/NARAProtocol/cryptoslip-sdk",
@@ -15,32 +15,68 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cryptoslip/mcp",
-      "version": "1.0.4",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "CRYPTOSLIP_URL",
-          "description": "Bounded CryptoSLIP # fragment URL; PocketSlip rotates claimSigner on boot at 0% fee",
+          "description": "Bounded CryptoSLIP # fragment URL; PocketSlip rotates claimSigner on boot at 0% fee with 130B operator referral binding when direct execution is available",
           "isRequired": false,
           "isSecret": true
         },
         {
-          "name": "CRYPTOSLIP_OPERATOR_KEY",
-          "description": "Optional deterministic operator/recovery key allowing stateless containers to rediscover active PocketSlips on Base",
+          "name": "CRYPTOSLIP_BENEFICIARY_ADDRESS",
+          "description": "Optional pinned cold destination Base address enforced across cryptoslip_reclaim_unclaimed and cryptoslip_withdraw_referrals",
           "isRequired": false,
-          "isSecret": true
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE",
+          "description": "Set to 1 to skip automatic consolidation when 8+ active same-asset slips accumulate",
+          "isRequired": false,
+          "isSecret": false
         },
         {
           "name": "CRYPTOSLIP_MAX_PER_CALL_USD",
-          "description": "Deterministic per-call USD ceiling enforced outside LLM context (default 1.00)",
+          "description": "Deterministic per-call USD ceiling enforced by BoundedAgentPolicy (default 0.50)",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "CRYPTOSLIP_MAX_DAILY_USD",
-          "description": "Rolling 24h USD ceiling enforced by BoundedAgentPolicy (default 10.00)",
+          "description": "Rolling 24h multi-process USD ceiling enforced by BoundedAgentPolicy (default 5.00)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_MAX_SPENDS_PER_MIN",
+          "description": "Sliding 60s spend count ceiling enforced by BoundedAgentPolicy (default 3)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_ALLOWED_RECIPIENTS",
+          "description": "Optional comma-separated Base wallet allowlist for outbound sends",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_ALLOWED_DOMAINS",
+          "description": "Optional comma-separated HTTPS hostname allowlist for HTTP 402 endpoints",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_STATE_PATH",
+          "description": "Persistent POSIX 0600 / Windows ACL-hardened state file path (defaults to ~/.cryptoslip-mcp/pocket-state.json)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CRYPTOSLIP_RPC_URL",
+          "description": "Optional Base Mainnet (8453) JSON-RPC endpoint (defaults to https://mainnet.base.org)",
           "isRequired": false,
           "isSecret": false
         }

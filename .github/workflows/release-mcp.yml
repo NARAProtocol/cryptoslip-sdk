@@ -1,41 +1,51 @@
-﻿name: Publish @cryptoslip/mcp via npm Trusted Publisher (OIDC)
+name: Publish @cryptoslip/mcp via npm Trusted Publisher (OIDC)
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   publish-mcp:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
-      - name: Upgrade npm CLI for Trusted Publishing (OIDC)
-        run: npm install -g npm@latest && npm --version
+      - name: Ensure pinned npm CLI for Trusted Publishing (OIDC)
+        run: |
+          CUR_NPM=$(npm --version)
+          echo "Bundled npm: $CUR_NPM"
+          if node -e "const [M,m,p]=process.argv[1].split('.').map(Number); process.exit(M>11||(M===11&&(m>5||(m===5&&p>=1)))?1:0)" "$CUR_NPM"; then
+            npm install -g npm@11.5.2 --ignore-scripts --no-audit --no-fund
+          fi
+          npm --version
       - name: Install, test, and build @cryptoslip/sdk & @cryptoslip/mcp
         run: |
-          npm ci --prefix packages/sdk --ignore-scripts
+          npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
           npm run build --prefix packages/sdk
           npm test --prefix packages/sdk
-          npm ci --prefix packages/mcp --ignore-scripts
+          npm ci --prefix packages/mcp --ignore-scripts --no-audit --no-fund
           npm run build --prefix packages/mcp
           npm test --prefix packages/mcp
-      - name: Attempt OIDC publish of @cryptoslip/sdk@1.0.2 (if Trusted Publisher enabled)
+      - name: Attempt OIDC publish of @cryptoslip/sdk@1.1.0 (if Trusted Publisher enabled)
         id: publish_sdk
         continue-on-error: true
         working-directory: packages/sdk
         run: npm publish --provenance --access public
-      - name: Prepare publishable @cryptoslip/mcp@1.0.4 manifest (use @cryptoslip/sdk@1.0.2 or vendor SDK dist)
+      - name: Prepare publishable @cryptoslip/mcp@1.1.0 manifest (use @cryptoslip/sdk@1.1.0 or vendor SDK dist)
         run: |
           SDK_VER=$(node -p "require('./packages/sdk/package.json').version")
           if npm view "@cryptoslip/sdk@$SDK_VER" version >/dev/null 2>&1; then
-            echo "Verified @cryptoslip/sdk@$SDK_VER on npm — linking dependency."
+            echo "Verified @cryptoslip/sdk@$SDK_VER on npm - linking dependency."
             SDK_VER="$SDK_VER" node --input-type=commonjs <<'EOF'
           const fs = require('fs');
           const p = 'packages/mcp/package.json';
@@ -44,7 +54,7 @@ jobs:
           fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
           EOF
           else
-            echo "@cryptoslip/sdk@$SDK_VER not yet OIDC-configured on npm — vendoring compiled SDK into @cryptoslip/mcp/dist/_vendor_sdk for 100% standalone runtime."
+            echo "@cryptoslip/sdk@$SDK_VER not yet OIDC-configured on npm - vendoring compiled SDK into @cryptoslip/mcp/dist/_vendor_sdk for 100% standalone runtime."
             node --input-type=commonjs <<'EOF'
           const fs = require('fs');
           const path = require('path');
@@ -68,7 +78,7 @@ jobs:
             rm -rf packages/mcp/node_modules/@cryptoslip/sdk
             npm install --prefix packages/mcp --no-package-lock --ignore-scripts --no-audit --no-fund
           fi
-      - name: Smoke-test compiled @cryptoslip/mcp CLI entrypoint before publish
+      - name: Smoke-test compiled @cryptoslip/mcp CLI entrypoint & annotations before publish
         run: |
           node --input-type=commonjs <<'EOF'
           const { spawn } = require('child_process');
@@ -81,15 +91,15 @@ jobs:
           child.stdout.on('data', (c) => {
             out += c.toString();
             if (out.split('\n').filter(Boolean).length >= 2) {
-              if (!out.includes('cryptoslip_status')) {
-                console.error('Unexpected stdout:', out);
+              if (!out.includes('cryptoslip_status') || !out.includes('"readOnlyHint":true')) {
+                console.error('Unexpected stdout (missing tools or annotations):', out);
                 process.exit(1);
               }
               child.kill();
               process.exit(0);
             }
           });
-          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '1.0.3' } } }) + '\n');
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '1.1.0' } } }) + '\n');
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
           setTimeout(() => {

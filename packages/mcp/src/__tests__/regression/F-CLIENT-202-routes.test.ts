@@ -160,13 +160,17 @@ describe('F-CLIENT-202 routes (MCP): a payout never throws its keys away', () =>
 
     fs.writeFileSync(statePath, snapshot);
     const restarted = payoutVault(chain, { stateFilePath: statePath, walletKey }).vault;
+    const beforeReplay = restarted.policy.getSnapshot();
+    expect(beforeReplay.spendsInLastMinute).toBe(1);
     expect((await restarted.getStatus()).heldPayouts.slips).toBe(2);
     const body = await restarted.batchPayout(args);
     expect(body.replayed).toBe(true);
     expect(body.count).toBe(2);
     expect(slipsWithoutKey(chain, '', linksText(body.outboundLinks))).toEqual([]);
     expect(chain.executorCalls()).toBe(1);
-    expect(restarted.policy.getSnapshot().spendsInLastMinute).toBe(0);
+    const afterReplay = restarted.policy.getSnapshot();
+    expect(afterReplay.spendsInLastMinute).toBe(beforeReplay.spendsInLastMinute);
+    expect(afterReplay.spentDailyUsdMicro).toBe(beforeReplay.spentDailyUsdMicro);
   });
 
   it('F-CLIENT-202 route 12: two servers on one state file, payouts interleaved in both orders: after every write the file holds the held entries of both, and neither ever writes a file that lacks an entry the other wrote', async () => {
