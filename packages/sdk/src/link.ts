@@ -204,6 +204,8 @@ export const CLAIM_SECRET_TEXT_FORMS: readonly ClaimSecretTextForm[] = Object.fr
   paramForm('seal-token-alias', 'seal-token', 'claim', 'l', '[A-Za-z0-9_-]{40,}', 'i'),
   // Compact links: `&k=` (32 bytes) and `&s=` (24 bytes) in base64url, read by expandCompactSlipHash.
   paramForm('compact-claim-key', 'claim-key', 'claim', 'k', '[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])', ''),
+  // Raw 32-byte hex `&k=` / `#k=` / `?k=` query or fragment parameters.
+  paramForm('hex-claim-key-param', 'claim-key', 'claim', 'k', '(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])', 'i'),
   paramForm('compact-sealed-prefix', 'sealed-key-prefix', 'claim', 's', '[A-Za-z0-9_-]{32}(?![A-Za-z0-9_-])', ''),
   paramForm('compact-code-salt', 'code-salt', 'fragment', 'z', '[A-Za-z0-9_-]{4,}', 'i'),
   // `_z<32hex>`: half of a code credential. Allowed in a Telegram startapp, so not in containsClaimKey.

@@ -158,6 +158,10 @@ const SAMPLES: Record<string, FormSample[]> = {
   'compact-claim-key': [
     { text: `https://slip.naraprotocol.io/#slip_7_5_3&k=${hexToBase64Url(KEY)}`, secrets: [hexToBase64Url(KEY)] },
   ],
+  'hex-claim-key-param': [
+    { text: `https://slip.naraprotocol.io/#slip_7_5_3&k=${KEY}`, secrets: [KEY_HEX] },
+    { text: `https://slip.naraprotocol.io/?k=${KEY_HEX}`, secrets: [KEY_HEX] },
+  ],
   'compact-sealed-prefix': [
     {
       text: `https://slip.naraprotocol.io/#slip_7_5_3&s=${hexToBase64Url(PREFIX_HEX)}`,

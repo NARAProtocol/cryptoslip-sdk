@@ -1,4 +1,4 @@
-# CryptoSLIP TypeScript SDK (`v1.0.1`) & PocketSlip MCP (`v1.0.3`)
+# CryptoSLIP TypeScript SDK (`@cryptoslip/sdk@1.1.0`) & PocketSlip MCP (`@cryptoslip/mcp@1.1.0`)
 
 [![CI](https://github.com/NARAProtocol/cryptoslip-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/NARAProtocol/cryptoslip-sdk/actions/workflows/ci.yml)
 [![npm @cryptoslip/sdk](https://img.shields.io/npm/v/@cryptoslip/sdk?label=%40cryptoslip%2Fsdk)](https://www.npmjs.com/package/@cryptoslip/sdk)
@@ -6,9 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Network: Base 8453](https://img.shields.io/badge/Base_Mainnet-8453-0052FF.svg)](https://basescan.org/address/0x3f80aa68Fb4834d6E119EE1cf932C14419Cf63EB#code)
 [![NARAProtocol/cryptoslip-sdk MCP server](https://glama.ai/mcp/servers/NARAProtocol/cryptoslip-sdk/badges/score.svg)](https://glama.ai/mcp/servers/NARAProtocol/cryptoslip-sdk)
-[![M8ven Trust](https://m8ven.ai/badge/mcp/naraprotocol/cryptoslip-sdk)](https://m8ven.ai/mcp/naraprotocol/cryptoslip-sdk?s=readme)
 
-Official **Zero-DOM TypeScript 6 SDK (`@cryptoslip/sdk`)** and **Bounded Agent MCP Server (`@cryptoslip/mcp`)** for **CryptoSLIP Protocol V3.2** on **Base Mainnet (`8453`)** — live at [https://slip.naraprotocol.io](https://slip.naraprotocol.io), ENS [https://cryptoslip.eth.limo](https://cryptoslip.eth.limo), and Telegram Mini App [@cryptoslip_bot/SLIP](https://t.me/cryptoslip_bot/SLIP).
+Official **Zero-DOM TypeScript SDK (`@cryptoslip/sdk`)** and **Bounded Agent MCP Server (`@cryptoslip/mcp`)** for **CryptoSLIP Protocol V3.2** on **Base Mainnet (`8453`)** — live at [https://slip.naraprotocol.io](https://slip.naraprotocol.io), ENS [https://cryptoslip.eth.limo](https://cryptoslip.eth.limo), and Telegram Mini App [@cryptoslip_bot/SLIP](https://t.me/cryptoslip_bot/SLIP).
 
 ---
 
@@ -16,31 +15,37 @@ Official **Zero-DOM TypeScript 6 SDK (`@cryptoslip/sdk`)** and **Bounded Agent M
 
 | Package | Path | Description |
 | :--- | :--- | :--- |
-| **`@cryptoslip/sdk`** | [`packages/sdk`](./packages/sdk) | 13 tree-shakeable zero-DOM subpaths (`Node 22+`, Cloudflare Workers, Deno, Bun, Browsers): 1-tx `Multicall3` batch payouts (`1..500` items in `<50ms` offline signing), zero-key `withCryptoSlip()` HTTP `402` Hono/Fetch/Express middleware + `verifyPartnerWebhookSignature()`, `0%` 1st `Keep in Slips` (`1:1` non-commingled wallet privacy), sub-200ms `Multicall3` deterministic lineage scanner (`@cryptoslip/sdk/recovery`), Circle `TokenPaymasterV08` `USDC` network fee UserOps, VOPRF encrypted voice notes, verifiable EIP-712 receipts, and `BoundedAgentPolicy` spend firewall. |
-| **`@cryptoslip/mcp`** | [`packages/mcp`](./packages/mcp) | `PocketSlip` Model Context Protocol (`stdio`) server (`@cryptoslip/mcp@1.0.3`, Sigstore OIDC provenance) & OpenClaw skill ([`skills/cryptoslip/SKILL.md`](./skills/cryptoslip/SKILL.md)). Provisions AI agents with a bounded `#` slip URL (`<1s` boot `Keep` rotation invalidating the `.env` link at `0%` fee, two-slot crash-safe `pendingTransition` journal, and stateless container recovery via `CRYPTOSLIP_OPERATOR_KEY`) instead of a raw wallet private key, exposing 7 policy-guarded tools. |
+| **`@cryptoslip/sdk`** | [`packages/sdk`](./packages/sdk) | 13 tree-shakeable zero-DOM subpaths (`Node >= 22`, Cloudflare Workers, Deno, Bun, Browsers): 1-tx `Multicall3` batch payouts (`1..500` items), zero-key `withCryptoSlip()` HTTP `402` Hono/Fetch/Express middleware + `verifyPartnerWebhookSignature()`, `0%` 1st `Keep in Slips` (`1:1` non-commingled slip privacy + `130B` operator referral consent), `deriveLinkPassphraseKeptKey()` KDF parity, sub-200ms `Multicall3` deterministic lineage scanner (`@cryptoslip/sdk/recovery`), Circle `TokenPaymasterV08` `USDC` network fee UserOps, VOPRF encrypted voice notes, verifiable EIP-712 receipts, and multi-process `BoundedAgentPolicy` spend firewall. |
+| **`@cryptoslip/mcp`** | [`packages/mcp`](./packages/mcp) | `PocketSlip` Model Context Protocol (`stdio`) server (`@cryptoslip/mcp@1.1.0`, Sigstore OIDC provenance) & OpenClaw skill ([`skills/cryptoslip/SKILL.md`](./skills/cryptoslip/SKILL.md)). Exposes 10 annotated tools (`[Read-only]` vs `[Writes on-chain]`), `<1s` boot `Keep` rotation + `130B` operator/partner referral binding, local-secret claim bounties (`?slipId=`), `0%` referral compounding, multi-process rolling 24h `policySpends` persistence, `CRYPTOSLIP_BENEFICIARY_ADDRESS` cold-destination pinning, best-effort `>= 8` slip consolidation (opt-out via `CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE=1`), Windows NTFS ACL + POSIX `0600` key protection, and stateless container recovery via `CRYPTOSLIP_OPERATOR_KEY`. |
 
 ---
 
 ## Quick Install
-
-### From npm (or Direct Signed GitHub Release Tarball)
 
 ```bash
 # Standard SDK install
 npm install @cryptoslip/sdk viem
 
 # Run the pinned, Sigstore-verified PocketSlip MCP server
-CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.0.3
+CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.1.0
 ```
 
 ---
 
-## Why Builders & AI Agents Integrate CryptoSLIP
+## MCP Tools (10 Annotated Tools)
 
-1. **1-Tx `Multicall3` Partner Dispenser (`1..500` Links, Zero `ERC20.approve`):** Mint up to 500 revocable DM links or irrevocable `No take-back` (`cancelLockedUntil = 9_999_999_999`) bounties in a single Base transaction via EIP-3009 `ReceiveWithAuthorization` + `MintPermit`, while preserving `slip.creator == partnerWallet` (`0%` creator reclaim on unopened DM links + `0.25%` lifetime on-chain `referrerOf` revenue share).
-2. **`0%` 1st `Keep in Slips` (`1:1` Non-Commingled Wallet Privacy):** Recipients and agents rotate `claimSigner` on-chain at `0%` protocol fee (`nonces(slipId): 0 -> 1`), keeping funds in isolated `1:1` positions rather than exposing their primary wallet balance or trade history.
-3. **Zero-Key HTTP `402` Tollbooth (`withCryptoSlip`) & Signed Webhooks:** Gate Hono, Fetch, or Express APIs directly into a watch-only multisig Safe with synchronous `SlipReplayGuard`, stateless `X-Payment-Refund-Slip` overcharge refunds, and `HMAC-SHA256` `verifyPartnerWebhookSignature()` (`slip.claimed`, `slip.kept`, `checkout.paid`).
-4. **Bounded `PocketSlip` Agent Wallets (`@cryptoslip/mcp`):** Never hand an LLM or untrusted sub-agent your main wallet private key. Hand it a `$5.00 USDC` slip URL; on startup, `PocketSlipVault` rotates the key on-chain in `<1s` and enforces out-of-context `BoundedAgentPolicy` per-call/daily USD caps, sliding-window rate limits, and output secret scrubbing.
+| Tool | Access | Summary |
+| :--- | :--- | :--- |
+| `cryptoslip_status` | `[Read-only]` | Redacted balance, `activeSlipCount`, `partnerReferrer`, pinned `beneficiaryAddress`, vault `v33`, policy caps, `openBountiesCount`, and `heldPayouts`. |
+| `cryptoslip_verify_or_export_receipt` | `[Read-only]` | Verifies `PaymentReceiptBundleV1` on Base Mainnet or exports signed JSON/CSV/HTML receipt. |
+| `cryptoslip_pay_human` | `[Writes on-chain]` | Mints/splits `#startapp=slip_...` payout link (or 12-char `scrypt` code) for DM delivery (`idempotencyKey` safe). |
+| `cryptoslip_batch_payout` | `[Writes on-chain]` | Packs `1..500` payouts into 1 `Multicall3` Base tx (`bc_ea68lz8s`) returning JSON/CSV `#` links. |
+| `cryptoslip_pay_x402_or_merchant` | `[Writes on-chain]` | Pays HTTP `402` endpoints or merchants via `splitAndPay` with `BoundedAgentPolicy` + `SlipMutex`. |
+| `cryptoslip_reclaim_unclaimed` | `[Writes on-chain]` *(or `[Read-only]` on `scanOnly: true`)* | `0%`-fee `refundSlipDirect` recovery (+ atomic/sequential forward to `CRYPTOSLIP_BENEFICIARY_ADDRESS` when set). |
+| `cryptoslip_withdraw_referrals` | `[Writes on-chain]` | Claims `0.25%` (`50/50`) lifetime `referralCredits` on Base Mainnet (pinned to `CRYPTOSLIP_BENEFICIARY_ADDRESS` when set). |
+| `cryptoslip_create_claim_bounty` | `[Writes on-chain]` | Issues a revocable claim bounty slip and returns only a public `?slipId=<id>&vault=<v>` verification link (secret kept locally on `0600` disk). |
+| `cryptoslip_settle_claim_bounty` | `[Writes on-chain]` | Pays a verified contributor `0x` address directly (`pay_address`), emits a DM link on request (`release_link`), or reclaims at `0%` fee (`reclaim`). |
+| `cryptoslip_compound_referrals` | `[Writes on-chain]` | Converts `0.25%` `referralCredits` directly into active tracked PocketSlip budget(s) at `0%` fee (`claimReferralAsSlip`). |
 
 ---
 
@@ -65,8 +70,7 @@ cd ../mcp && npm install && npm run typecheck && npm run lint && npm test && npm
 
 ## Security & Disclosure
 
-- Claim keys (`_k<64hex>`), voice keys (`&vk=`), and seals travel **strictly inside `#` URL fragments** — never inside HTTP query strings or server logs.
-- Report vulnerabilities via [`https://slip.naraprotocol.io/.well-known/security.txt`](https://slip.naraprotocol.io/.well-known/security.txt) (`security@naraprotocol.io`).
+See [`SECURITY.md`](./SECURITY.md) and [`https://slip.naraprotocol.io/.well-known/security.txt`](https://slip.naraprotocol.io/.well-known/security.txt) (`security@naraprotocol.io`).
 
 ## License
 

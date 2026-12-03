@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   redactSecretsFromToolOutput,
@@ -23,7 +24,90 @@ export const CRYPTOSLIP_MCP_TOOL_NAMES = [
   'cryptoslip_verify_or_export_receipt',
   'cryptoslip_reclaim_unclaimed',
   'cryptoslip_withdraw_referrals',
+  'cryptoslip_create_claim_bounty',
+  'cryptoslip_settle_claim_bounty',
+  'cryptoslip_compound_referrals',
 ] as const;
+
+export type CryptoSlipToolAnnotation = Required<
+  Pick<ToolAnnotations, 'title' | 'readOnlyHint' | 'destructiveHint' | 'idempotentHint' | 'openWorldHint'>
+>;
+
+export const CRYPTOSLIP_MCP_TOOL_ANNOTATIONS: Record<
+  (typeof CRYPTOSLIP_MCP_TOOL_NAMES)[number],
+  CryptoSlipToolAnnotation
+> = {
+  cryptoslip_status: {
+    title: 'Get PocketSlip Status',
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+  cryptoslip_pay_human: {
+    title: 'Create Human Payout Link',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  cryptoslip_batch_payout: {
+    title: 'Execute Multicall3 Batch Payout',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  cryptoslip_pay_x402_or_merchant: {
+    title: 'Pay HTTP 402 API or Merchant',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  cryptoslip_verify_or_export_receipt: {
+    title: 'Verify or Export Payment Receipt',
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+  cryptoslip_reclaim_unclaimed: {
+    title: 'Reclaim Unclaimed Slip',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+  cryptoslip_withdraw_referrals: {
+    title: 'Withdraw Referral Credits',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+  cryptoslip_create_claim_bounty: {
+    title: 'Create Claim Bounty Slip',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  cryptoslip_settle_claim_bounty: {
+    title: 'Settle Claim Bounty Slip',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  cryptoslip_compound_referrals: {
+    title: 'Compound Referral Rewards',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+};
 
 export interface CreateCryptoSlipMcpServerOptions {
   vault?: PocketSlipVault;
@@ -133,14 +217,19 @@ export function createCryptoSlipMcpServer(
 
   const server = new McpServer({
     name: '@cryptoslip/mcp',
-    version: '1.0.4',
+    version: '1.1.0',
   });
 
   // 1. cryptoslip_status
-  server.tool(
+  server.registerTool(
     'cryptoslip_status',
-    'Returns the active PocketSlip balance, Base Mainnet v33 vault address, boot rotation status, BoundedAgentPolicy limits, and heldPayouts (payout slips whose links are not known to have reached you: how many, how old, the total per asset) with zero raw keys.',
-    {},
+    {
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_status.title,
+      description:
+        'Returns the active PocketSlip balance, activeSlipCount, Base Mainnet v33 vault address, optional beneficiaryAddress pin, boot rotation status, BoundedAgentPolicy limits, and heldPayouts (payout slips whose links are not known to have reached you: how many, how old, the total per asset) with zero raw keys.',
+      inputSchema: {},
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_status,
+    },
     async () => {
       try {
         const status = await pocketVault.getStatus();
@@ -152,24 +241,29 @@ export function createCryptoSlipMcpServer(
   );
 
   // 2. cryptoslip_pay_human
-  server.tool(
+  server.registerTool(
     'cryptoslip_pay_human',
-    'Creates or splits a 1-tap #startapp=slip_... payout link (or 12-character scrypt claim code) for paying a human contributor over Telegram, X DM, or SMS. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s link and nothing is paid twice.',
     {
-      amount: z
-        .string()
-        .describe('Human decimal amount (e.g. "1.50") or atomic integer when amountIsAtomic is true'),
-      amountIsAtomic: z.boolean().optional(),
-      asset: assetEnum.optional(),
-      noTakeBack: z
-        .boolean()
-        .optional()
-        .describe('Set true for permanent No take-back finality (9_999_999_999); false allows 0%-fee reclaim if unclaimed'),
-      mode: z.enum(['open', 'code']).optional(),
-      grossUpForExitFee: z.boolean().optional(),
-      note: z.string().max(120).optional(),
-      recipientLabel: z.string().max(128).optional(),
-      idempotencyKey: idempotencyKeySchema,
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_pay_human.title,
+      description:
+        'Creates or splits a 1-tap #startapp=slip_... payout link (or 12-character scrypt claim code) for paying a human contributor over Telegram, X DM, or SMS. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s link and nothing is paid twice.',
+      inputSchema: {
+        amount: z
+          .string()
+          .describe('Human decimal amount (e.g. "1.50") or atomic integer when amountIsAtomic is true'),
+        amountIsAtomic: z.boolean().optional(),
+        asset: assetEnum.optional(),
+        noTakeBack: z
+          .boolean()
+          .optional()
+          .describe('Set true for permanent No take-back finality (9_999_999_999); false allows 0%-fee reclaim if unclaimed'),
+        mode: z.enum(['open', 'code']).optional(),
+        grossUpForExitFee: z.boolean().optional(),
+        note: z.string().max(120).optional(),
+        recipientLabel: z.string().max(128).optional(),
+        idempotencyKey: idempotencyKeySchema,
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_pay_human,
     },
     async (args, extra) => {
       try {
@@ -184,27 +278,32 @@ export function createCryptoSlipMcpServer(
   );
 
   // 3. cryptoslip_batch_payout
-  server.tool(
+  server.registerTool(
     'cryptoslip_batch_payout',
-    'Executes a 1-tx Multicall3 batch payout (1..500 slips) on Base Mainnet with Builder Code bc_ea68lz8s and returns JSON or CSV # links. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s links and nothing is paid twice.',
     {
-      items: z
-        .array(
-          z.object({
-            amount: z.string(),
-            amountIsAtomic: z.boolean().optional(),
-            asset: assetEnum.optional(),
-            noTakeBack: z.boolean().optional(),
-            grossUpForExitFee: z.boolean().optional(),
-            mode: z.enum(['open', 'code']).optional(),
-            note: z.string().max(120).optional(),
-            recipientRef: z.string().max(128).optional(),
-          }),
-        )
-        .min(1)
-        .max(500),
-      format: z.enum(['json', 'csv', 'both']).optional(),
-      idempotencyKey: idempotencyKeySchema,
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_batch_payout.title,
+      description:
+        'Executes a 1-tx Multicall3 batch payout (1..500 slips) on Base Mainnet with Builder Code bc_ea68lz8s and returns JSON or CSV # links. After a timeout or an error, call again with the same arguments (or idempotencyKey): you get the first payout\'s links and nothing is paid twice.',
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              amount: z.string(),
+              amountIsAtomic: z.boolean().optional(),
+              asset: assetEnum.optional(),
+              noTakeBack: z.boolean().optional(),
+              grossUpForExitFee: z.boolean().optional(),
+              mode: z.enum(['open', 'code']).optional(),
+              note: z.string().max(120).optional(),
+              recipientRef: z.string().max(128).optional(),
+            }),
+          )
+          .min(1)
+          .max(500),
+        format: z.enum(['json', 'csv', 'both']).optional(),
+        idempotencyKey: idempotencyKeySchema,
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_batch_payout,
     },
     async (args, extra) => {
       try {
@@ -219,20 +318,25 @@ export function createCryptoSlipMcpServer(
   );
 
   // 4. cryptoslip_pay_x402_or_merchant
-  server.tool(
+  server.registerTool(
     'cryptoslip_pay_x402_or_merchant',
-    'Pays an HTTP 402 API endpoint or merchant wallet from the active PocketSlip via splitAndPay with BoundedAgentPolicy, SlipMutex, and $0.10 remainder guard.',
     {
-      recipient: z
-        .string()
-        .describe('0x Base wallet address, #startapp=pos_<address>, or #startapp=pay_<address> URL'),
-      amount: z.string().describe('Amount to pay (decimal string unless amountIsAtomic is true)'),
-      amountIsAtomic: z.boolean().optional(),
-      endpointUrl: z
-        .string()
-        .optional()
-        .describe('Optional HTTPS endpoint URL validated against policy allowedDomains'),
-      allowFullCashOnDust: z.boolean().optional(),
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_pay_x402_or_merchant.title,
+      description:
+        'Pays an HTTP 402 API endpoint or merchant wallet from the active PocketSlip via splitAndPay with BoundedAgentPolicy, SlipMutex, and $0.10 remainder guard.',
+      inputSchema: {
+        recipient: z
+          .string()
+          .describe('0x Base wallet address, #startapp=pos_<address>, or #startapp=pay_<address> URL'),
+        amount: z.string().describe('Amount to pay (decimal string unless amountIsAtomic is true)'),
+        amountIsAtomic: z.boolean().optional(),
+        endpointUrl: z
+          .string()
+          .optional()
+          .describe('Optional HTTPS endpoint URL validated against policy allowedDomains'),
+        allowFullCashOnDust: z.boolean().optional(),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_pay_x402_or_merchant,
     },
     async (args) => {
       try {
@@ -245,42 +349,47 @@ export function createCryptoSlipMcpServer(
   );
 
   // 5. cryptoslip_verify_or_export_receipt
-  server.tool(
+  server.registerTool(
     'cryptoslip_verify_or_export_receipt',
-    'Verifies a PaymentReceiptBundleV1 on Base Mainnet or exports a signed JSON/CSV/HTML payment receipt.',
     {
-      action: z.enum(['verify', 'export']),
-      bundleJson: z
-        .string()
-        .optional()
-        .describe('Serialized PaymentReceiptBundleV1 JSON when action is "verify"'),
-      expectedRecipient: z.string().optional(),
-      minNetAmountAtomic: z.string().optional(),
-      slipId: z.string().optional(),
-      txHash: z.string().optional(),
-      blockNumber: z.number().int().nonnegative().optional(),
-      blockTimestamp: z.number().int().nonnegative().optional(),
-      settlementType: z
-        .enum([
-          'mint',
-          'claim',
-          'keep',
-          'split_pay',
-          'combine_pay',
-          'swap_pay',
-          'direct_transfer',
-        ])
-        .optional(),
-      asset: assetEnum.optional(),
-      grossAmount: z.string().optional(),
-      feeAmount: z.string().optional(),
-      netAmount: z.string().optional(),
-      recipient: z.string().optional(),
-      merchantLabel: z.string().optional(),
-      orderId: z.string().optional(),
-      signWithOperatorKey: z.boolean().optional(),
-      includeCsv: z.boolean().optional(),
-      includeHtml: z.boolean().optional(),
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_verify_or_export_receipt.title,
+      description:
+        'Verifies a PaymentReceiptBundleV1 on Base Mainnet or exports a signed JSON/CSV/HTML payment receipt.',
+      inputSchema: {
+        action: z.enum(['verify', 'export']),
+        bundleJson: z
+          .string()
+          .optional()
+          .describe('Serialized PaymentReceiptBundleV1 JSON when action is "verify"'),
+        expectedRecipient: z.string().optional(),
+        minNetAmountAtomic: z.string().optional(),
+        slipId: z.string().optional(),
+        txHash: z.string().optional(),
+        blockNumber: z.number().int().nonnegative().optional(),
+        blockTimestamp: z.number().int().nonnegative().optional(),
+        settlementType: z
+          .enum([
+            'mint',
+            'claim',
+            'keep',
+            'split_pay',
+            'combine_pay',
+            'swap_pay',
+            'direct_transfer',
+          ])
+          .optional(),
+        asset: assetEnum.optional(),
+        grossAmount: z.string().optional(),
+        feeAmount: z.string().optional(),
+        netAmount: z.string().optional(),
+        recipient: z.string().optional(),
+        merchantLabel: z.string().optional(),
+        orderId: z.string().optional(),
+        signWithOperatorKey: z.boolean().optional(),
+        includeCsv: z.boolean().optional(),
+        includeHtml: z.boolean().optional(),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_verify_or_export_receipt,
     },
     async (args) => {
       try {
@@ -346,13 +455,22 @@ export function createCryptoSlipMcpServer(
   );
 
   // 6. cryptoslip_reclaim_unclaimed
-  server.tool(
+  server.registerTool(
     'cryptoslip_reclaim_unclaimed',
-    'Scans or executes a 0%-fee refundSlipDirect on Base Mainnet to recover unclaimed revocable (cancelLockedUntil == 0) DM slips, including held payout slips whose ids were never tracked.',
     {
-      slipId: z.string().optional().describe('Specific slipId to reclaim; omit to scan recent slips'),
-      scanOnly: z.boolean().optional().describe('When true, lists reclaimable slips without submitting a transaction'),
-      minAgeSeconds: z.number().int().nonnegative().optional(),
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_reclaim_unclaimed.title,
+      description:
+        'Scans or executes a 0%-fee refundSlipDirect on Base Mainnet to recover unclaimed revocable (cancelLockedUntil == 0) DM slips, including held payout slips whose ids were never tracked.',
+      inputSchema: {
+        slipId: z.string().optional().describe('Specific slipId to reclaim; omit to scan recent slips'),
+        scanOnly: z.boolean().optional().describe('When true, lists reclaimable slips without submitting a transaction'),
+        minAgeSeconds: z.number().int().nonnegative().optional(),
+        to: z
+          .string()
+          .optional()
+          .describe('Optional safe destination wallet address (pinned to CRYPTOSLIP_BENEFICIARY_ADDRESS when set)'),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_reclaim_unclaimed,
     },
     async (args) => {
       try {
@@ -365,16 +483,117 @@ export function createCryptoSlipMcpServer(
   );
 
   // 7. cryptoslip_withdraw_referrals
-  server.tool(
+  server.registerTool(
     'cryptoslip_withdraw_referrals',
-    'Withdraws accumulated 0.25% (50/50 share) lifetime referralCredits across USDC, cbBTC, ETH, and NARA on Base Mainnet.',
     {
-      to: z.string().optional().describe('Optional safe destination Base wallet address'),
-      assets: z.array(assetEnum).optional(),
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_withdraw_referrals.title,
+      description:
+        'Withdraws accumulated 0.25% (50/50 share) lifetime referralCredits across USDC, cbBTC, ETH, and NARA on Base Mainnet.',
+      inputSchema: {
+        to: z
+          .string()
+          .optional()
+          .describe('Optional safe destination Base wallet address (pinned to CRYPTOSLIP_BENEFICIARY_ADDRESS when set)'),
+        assets: z.array(assetEnum).optional(),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_withdraw_referrals,
     },
     async (args) => {
       try {
         const res = await pocketVault.withdrawReferrals(args);
+        return formatJsonResult(res);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 8. cryptoslip_create_claim_bounty
+  server.registerTool(
+    'cryptoslip_create_claim_bounty',
+    {
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_create_claim_bounty.title,
+      description:
+        'Creates a revocable claim bounty slip on Base Mainnet and returns only a public ?slipId=<id>&vault=<v> verification URL while holding the claim secret locally until settlement or 0%-fee reclaim.',
+      inputSchema: {
+        amount: z
+          .string()
+          .describe('Human decimal amount (e.g. "1.50") or atomic integer when amountIsAtomic is true'),
+        amountIsAtomic: z.boolean().optional(),
+        asset: assetEnum.optional(),
+        taskRef: z.string().max(128).optional().describe('Optional contributor or task identifier'),
+        note: z.string().max(120).optional().describe('Optional short human-readable task memo'),
+        reviewByUnix: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe('Optional target UNIX timestamp (seconds) after which unclaimed bounties can be reclaimed at 0% fee'),
+        idempotencyKey: idempotencyKeySchema,
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_create_claim_bounty,
+    },
+    async (args, extra) => {
+      try {
+        const res = await runWithPayoutRequestContext(payoutRequestContext(extra as PayoutRequestExtra), () =>
+          pocketVault.createClaimBounty(args),
+        );
+        return formatJsonResult(res);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 9. cryptoslip_settle_claim_bounty
+  server.registerTool(
+    'cryptoslip_settle_claim_bounty',
+    {
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_settle_claim_bounty.title,
+      description:
+        'Settles a locally held claim bounty directly to a verified contributor 0x address (keeping the # secret off LLM output), releases the private DM link when explicitly requested, or reclaims it at 0% fee.',
+      inputSchema: {
+        slipId: z.string().describe('Slip ID (e.g. "42" or "v33:42") of an open local claim bounty'),
+        action: z
+          .enum(['pay_address', 'release_link', 'reclaim'])
+          .optional()
+          .describe('Default pay_address pays contributor directly without exposing # secrets; release_link returns the private DM link; reclaim recovers funds at 0% fee'),
+        recipientAddress: z
+          .string()
+          .optional()
+          .describe('Contributor Base 0x address required when action is pay_address'),
+        to: z
+          .string()
+          .optional()
+          .describe('Optional reclaim destination (pinned to CRYPTOSLIP_BENEFICIARY_ADDRESS when set)'),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_settle_claim_bounty,
+    },
+    async (args) => {
+      try {
+        const res = await pocketVault.settleClaimBounty(args);
+        return formatJsonResult(res);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 10. cryptoslip_compound_referrals
+  server.registerTool(
+    'cryptoslip_compound_referrals',
+    {
+      title: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_compound_referrals.title,
+      description:
+        'Converts accumulated 0.25% referral credits directly into active tracked PocketSlip budget(s) at 0% fee via claimReferralAsSlip without leaving CryptoSLIP.',
+      inputSchema: {
+        assets: z.array(assetEnum).optional(),
+      },
+      annotations: CRYPTOSLIP_MCP_TOOL_ANNOTATIONS.cryptoslip_compound_referrals,
+    },
+    async (args) => {
+      try {
+        const res = await pocketVault.compoundReferrals(args);
         return formatJsonResult(res);
       } catch (err) {
         return formatErrorResult(err);
@@ -387,7 +606,7 @@ export function createCryptoSlipMcpServer(
 
 /**
  * Starts the `@cryptoslip/mcp` server over stdio and triggers eager `V-01` `bootAndRotate()`
- * when `CRYPTOSLIP_URL` is configured so `.env` slip keys rotate in `<1s` on boot.
+ * when `CRYPTOSLIP_URL` or `CRYPTOSLIP_PARTNER_SLIP` is configured so startup keys/referrals settle in `<1s`.
  */
 export async function startCryptoSlipStdioServer(
   options: CreateCryptoSlipMcpServerOptions = {},
@@ -404,7 +623,12 @@ export async function startCryptoSlipStdioServer(
     : 'State file: none (no disk). Keys survive a restart only through CRYPTOSLIP_OPERATOR_KEY; without it, steps that cannot be undone are refused (KEY_PERSISTENCE_REQUIRED).';
   process.stderr.write(`[@cryptoslip/mcp] ${redactSecretsFromToolOutput(stateLine)}\n`);
 
-  if (options.vaultConfig?.slipUrl || process.env.CRYPTOSLIP_URL) {
+  if (
+    options.vaultConfig?.slipUrl ||
+    process.env.CRYPTOSLIP_URL ||
+    options.vaultConfig?.partnerSlipUrl ||
+    process.env.CRYPTOSLIP_PARTNER_SLIP
+  ) {
     // Eager V-01 boot rotation; errors log safely to stderr without exposing raw secrets
     try {
       await pocketVault.bootAndRotate();

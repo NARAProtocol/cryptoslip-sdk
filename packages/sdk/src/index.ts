@@ -11,3 +11,6 @@ export * from './receipts.js';
 export * from './middleware.js';
 export * from './policy.js';
 export * from './recovery.js';
+export * from './escape.js';
+export * from './compactPacket.js';
+export * from './pq.js';

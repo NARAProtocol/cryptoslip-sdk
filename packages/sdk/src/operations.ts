@@ -13,7 +13,7 @@ import {
   type Address,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { CRYPTO_SLIP_VAULT_V32_ABI } from './abi.js';
 import {
   appendBuilderCodeSuffix,
@@ -30,6 +30,7 @@ import {
   NARA_BASE_ADDRESS,
   NARA_LIQUIDITY_HOOK_V5_ADDRESS,
   normalizeSdkAsset,
+  REFERRAL_BIND_MINIMUMS_V33,
   resolveAssetMetadata,
   SlipStatus,
   TREASURY_SAFE_ADDRESS,
@@ -43,8 +44,11 @@ import {
   type SlipStatusCode,
   type VaultTag,
 } from './constants.js';
-import { redactClaimSecretText } from './link.js';
+import { parseSlipUrl, redactClaimSecretText } from './link.js';
+import { redactSecretsFromToolOutput } from './policy.js';
 import {
+  CANONICAL_SIMPLE_7702_DELEGATION_CODE,
+  canSponsorWithCircleUsdcPaymaster,
   encodeSimple7702Calls,
   executeGaslessTransport,
   executeViaCircleUsdcPaymaster,
@@ -74,6 +78,7 @@ import {
 } from './permits.js';
 
 const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const ERC20_TRANSFER_ABI = parseAbi(['function transfer(address to, uint256 amount) returns (bool)']);
 
 // ============================================================================
 // Typed Protocol & Frontier Defense Errors (`V-03`, `V-05`, Hard Invariant #1)
@@ -556,6 +561,17 @@ export interface KeepSlipOptions extends SharedTransportExecutionOptions {
   isBootKeep?: boolean;
   /** Defaults to `false` (`V-07`: `Claim` binds `userMainWallet`, while `Keep` binds `freshEphemeralAddress`). */
   bindReferrerOnKeep?: boolean;
+  /**
+   * Privacy toggle: when `true`, skips `130-byte` `ReferralConsent` attachment and refuses direct
+   * broadcast from `newHolder` (so no public `referrerOf` binding is emitted on-chain).
+   */
+  suppressReferrer?: boolean;
+  /**
+   * Optional permanent wallet/operator signer used as `newHolder` + `ReferralConsent` signer when
+   * `keepEscrowedInVault === true` executes without Edge Relay (`Circle TokenPaymasterV08` or direct EOA),
+   * binding `referrerOf[operatorAddress] = slip.creator` permanently on-chain on 1st Boot Keep.
+   */
+  referralConsentSigner?: SlipSignerInput;
   chainTimestampSec?: bigint | number;
   ttlSeconds?: number;
   mutex?: SlipMutex;
@@ -574,6 +590,8 @@ export interface KeepSlipResult {
   readonly vault: VaultTag;
   readonly newClaimPrivateKey: Hex;
   readonly newClaimSigner: Address;
+  readonly boundReferrerHolder?: Address;
+  readonly attachedReferralConsent?: boolean;
   readonly grossAmountUnits: bigint;
   readonly feeUnits: bigint;
   readonly netAmountUnits: bigint;
@@ -675,34 +693,128 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
     const headTs = await resolveChainHeadTimestamp(publicClient, options.chainTimestampSec);
     const deadline = computePermitDeadline(headTs, ttlSeconds);
 
-    const { signature: acceptSig } = await signAcceptPermit(currentSigner, {
-      slipId,
-      newHolder: newClaimSigner,
-      newClaimSigner,
-      keepEscrowedInVault: true,
-      nonce: state.nonce,
-      deadline,
-      relayer: ZERO_ADDRESS,
-      vault,
-    });
-
-    let finalSignature: Hex = acceptSig;
-    let consentSig: Hex | undefined;
-    if (
-      options.bindReferrerOnKeep &&
+    const canAttemptReferralBind =
+      !options.suppressReferrer &&
+      Boolean(options.bindReferrerOnKeep) &&
+      !alreadyKeptOrSelfCreated &&
       state.creator !== ZERO_ADDRESS &&
-      state.creator.toLowerCase() !== state.claimSigner.toLowerCase() &&
-      state.creator.toLowerCase() !== newClaimSigner.toLowerCase()
-    ) {
-      const consent = await signReferralConsent(newClaimPrivateKey, {
-        recipient: newClaimSigner,
+      state.creator.toLowerCase() !== state.claimSigner.toLowerCase();
+
+    let useDirectOperatorHolder = false;
+    let directHolderAddress: Address = newClaimSigner;
+    let directAcceptSignature: Hex | undefined;
+    let directConsentSignature: Hex | undefined;
+
+    if (canAttemptReferralBind && options.referralConsentSigner) {
+      const consentSigner = await toSlipSigner(options.referralConsentSigner);
+      const consentAddr = getAddress(await consentSigner.getAddress());
+      const consentEligible =
+        consentAddr.toLowerCase() !== state.creator.toLowerCase() &&
+        consentAddr.toLowerCase() !== state.claimSigner.toLowerCase() &&
+        consentAddr.toLowerCase() !== state.refundBeneficiary.toLowerCase() &&
+        consentAddr.toLowerCase() !== newClaimSigner.toLowerCase() &&
+        !BLOCKED_PAYMENT_TARGETS.has(consentAddr.toLowerCase());
+
+      if (consentEligible) {
+        const directTransportAvailable =
+          Boolean(options.walletClient || options.directBroadcast) ||
+          (options.paymasterSignerKey
+            ? await canSponsorWithCircleUsdcPaymaster({
+                userAddress: privateKeyToAccount(options.paymasterSignerKey).address,
+                publicClient,
+                timeoutMs: 2_500,
+              })
+                .then((r) => r.ok)
+                .catch(() => false)
+            : false);
+
+        if (directTransportAvailable) {
+          const directPermit = await signAcceptPermit(currentSigner, {
+            slipId,
+            newHolder: consentAddr,
+            newClaimSigner,
+            keepEscrowedInVault: true,
+            nonce: state.nonce,
+            deadline,
+            relayer: ZERO_ADDRESS,
+            vault,
+          });
+          const directConsent = await signReferralConsent(consentSigner, {
+            recipient: consentAddr,
+            slipId,
+            referrer: state.creator,
+            deadline,
+            vault,
+          });
+          directHolderAddress = consentAddr;
+          directConsentSignature = directConsent.signature;
+          directAcceptSignature = packPermitWithReferralConsent(
+            directPermit.signature,
+            directConsent.signature,
+          );
+          useDirectOperatorHolder = true;
+        }
+      }
+    }
+
+    let relaySignature: Hex | undefined;
+    let relayConsentSig: Hex | undefined;
+    let relayBody: Record<string, unknown> | undefined;
+
+    if (!alreadyKeptOrSelfCreated && !useDirectOperatorHolder) {
+      const { signature: acceptSig } = await signAcceptPermit(currentSigner, {
         slipId,
-        referrer: state.creator,
+        newHolder: newClaimSigner,
+        newClaimSigner,
+        keepEscrowedInVault: true,
+        nonce: state.nonce,
         deadline,
+        relayer: ZERO_ADDRESS,
         vault,
       });
-      consentSig = consent.signature;
-      finalSignature = packPermitWithReferralConsent(acceptSig, consentSig);
+      relaySignature = acceptSig;
+      if (canAttemptReferralBind && state.creator.toLowerCase() !== newClaimSigner.toLowerCase()) {
+        const consent = await signReferralConsent(newClaimPrivateKey, {
+          recipient: newClaimSigner,
+          slipId,
+          referrer: state.creator,
+          deadline,
+          vault,
+        });
+        relayConsentSig = consent.signature;
+        relaySignature = packPermitWithReferralConsent(acceptSig, relayConsentSig);
+      }
+      relayBody = {
+        mode: 'v32',
+        vault: state.vaultAddress,
+        slipId: slipId.toString(),
+        newHolder: newClaimSigner,
+        newClaimSigner,
+        keepEscrowedInVault: true,
+        relayer: ZERO_ADDRESS,
+        deadline: deadline.toString(),
+        signature: relaySignature,
+        ...(relayConsentSig ? { referralConsentSignature: relayConsentSig } : {}),
+      };
+    }
+
+    let finalCallSignature: Hex;
+    if (useDirectOperatorHolder && directAcceptSignature) {
+      finalCallSignature = directAcceptSignature;
+    } else if (relaySignature) {
+      finalCallSignature = relaySignature;
+    } else {
+      const { signature: acceptSig } = await signAcceptPermit(currentSigner, {
+        slipId,
+        newHolder: newClaimSigner,
+        newClaimSigner,
+        keepEscrowedInVault: true,
+        nonce: state.nonce,
+        deadline,
+        relayer: ZERO_ADDRESS,
+        vault,
+      });
+      finalCallSignature = acceptSig;
     }
 
     await options.onBeforeBroadcast?.({
@@ -712,24 +824,32 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
       newClaimSigner,
     });
 
+    if (options.suppressReferrer) {
+      const targetHolderLower = (useDirectOperatorHolder ? directHolderAddress : newClaimSigner).toLowerCase();
+      const walletSender = options.walletClient?.account?.address?.toLowerCase();
+      const paymasterSender = options.paymasterSignerKey
+        ? privateKeyToAccount(options.paymasterSignerKey).address.toLowerCase()
+        : undefined;
+      if (walletSender === targetHolderLower || paymasterSender === targetHolderLower) {
+        throw new SlipOperationError(
+          'suppressReferrer: direct broadcast from newHolder would bind referrerOf[holder] on-chain; use an Edge Relay or separate gas payer.',
+        );
+      }
+    }
+
     const callData = encodeFunctionData({
       abi: CRYPTO_SLIP_VAULT_V32_ABI,
       functionName: 'acceptWithPermit',
-      args: [slipId, newClaimSigner, newClaimSigner, true, ZERO_ADDRESS, deadline, finalSignature],
+      args: [
+        slipId,
+        useDirectOperatorHolder ? directHolderAddress : newClaimSigner,
+        newClaimSigner,
+        true,
+        ZERO_ADDRESS,
+        deadline,
+        finalCallSignature,
+      ],
     });
-
-    const relayBody: Record<string, unknown> = {
-      mode: 'v32',
-      vault: state.vaultAddress,
-      slipId: slipId.toString(),
-      newHolder: newClaimSigner,
-      newClaimSigner,
-      keepEscrowedInVault: true,
-      relayer: ZERO_ADDRESS,
-      deadline: deadline.toString(),
-      signature: finalSignature,
-      ...(consentSig ? { referralConsentSignature: consentSig } : {}),
-    };
 
     // From here on the signed permit names the new key. If the transport throws, the permit may
     // still land, so the key goes back to the caller on the error instead of being dropped.
@@ -741,10 +861,8 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
         telegramInitData: options.telegramInitData,
         partnerKey: options.partnerKey,
         relayClient: options.relayClient,
-        // Edge Relay only sponsors 1st Keep (`!alreadyKeptOrSelfCreated`)
-        ...(alreadyKeptOrSelfCreated
-          ? {}
-          : { relayPath: '/api/relay/accept', relayBody }),
+        // Edge Relay only sponsors 1st Keep (`!alreadyKeptOrSelfCreated`), and skips relay when binding permanent operatorAddress
+        ...(relayBody ? { relayPath: '/api/relay/accept', relayBody } : {}),
         operationKind: options.isBootKeep ? 'boot_keep' : 'keep',
         estimatedUsdMicro: estimateAssetUsdMicro(state.amount, state.asset),
         calls: [{ to: state.vaultAddress, data: callData }],
@@ -772,12 +890,23 @@ export async function keepSlip(options: KeepSlipOptions): Promise<KeepSlipResult
       });
     }
 
+    const consentAttached = useDirectOperatorHolder
+      ? Boolean(directConsentSignature)
+      : Boolean(relayConsentSig);
+    const boundReferrerHolder = consentAttached
+      ? useDirectOperatorHolder
+        ? directHolderAddress
+        : newClaimSigner
+      : undefined;
+
     return {
       txHash: transportRes.txHash,
       slipId,
       vault,
       newClaimPrivateKey,
       newClaimSigner,
+      ...(boundReferrerHolder ? { boundReferrerHolder } : {}),
+      attachedReferralConsent: consentAttached,
       grossAmountUnits: state.amount,
       feeUnits,
       netAmountUnits,
@@ -802,6 +931,12 @@ export interface ClaimSlipOptions extends SharedTransportExecutionOptions {
    * permanently binding `referrerOf[recipient] = slip.creator` on-chain (`0.25%` lifetime share)!
    */
   recipientSigner?: SlipSignerInput;
+  /**
+   * Privacy toggle: when `true`, omits `130-byte` `ReferralConsent` and refuses direct/paymaster
+   * broadcast whose `msg.sender` equals `recipient` (because `_hasReferralConsent` auto-returns `true`
+   * when `msg.sender == recipient`).
+   */
+  suppressReferrer?: boolean;
   vault?: VaultTag;
   chainTimestampSec?: bigint | number;
   ttlSeconds?: number;
@@ -887,13 +1022,26 @@ export async function claimSlip(options: ClaimSlipOptions): Promise<ClaimSlipRes
     let attachedReferralConsent = false;
 
     const eligibleForRefBind =
+      !options.suppressReferrer &&
       isV32ProtocolVault(vault) &&
       state.creator !== ZERO_ADDRESS &&
       state.creator.toLowerCase() !== state.claimSigner.toLowerCase() &&
       state.creator.toLowerCase() !== recipient.toLowerCase() &&
       state.creator.toLowerCase() !== TREASURY_SAFE_ADDRESS.toLowerCase() &&
-      !state.refundFeeRequired &&
       state.amount >= minSlipAmount(state.asset, vault);
+
+    if (options.suppressReferrer) {
+      const recipientLower = recipient.toLowerCase();
+      const walletSender = options.walletClient?.account?.address?.toLowerCase();
+      const paymasterSender = options.paymasterSignerKey
+        ? privateKeyToAccount(options.paymasterSignerKey).address.toLowerCase()
+        : undefined;
+      if (walletSender === recipientLower || paymasterSender === recipientLower) {
+        throw new SlipOperationError(
+          'suppressReferrer: direct broadcast from recipient would bind referrerOf[recipient] on-chain; use an Edge Relay or separate gas payer.',
+        );
+      }
+    }
 
     if (options.recipientSigner && eligibleForRefBind) {
       const recSigner = await toSlipSigner(options.recipientSigner);
@@ -2291,13 +2439,22 @@ export interface RefundSlipDirectOptions {
   bundlerFetch?: BundlerFetchFn;
   mutex?: SlipMutex;
   onStatus?: (msg: string) => void;
+  /**
+   * Optional locked cold/beneficiary address (`CRYPTOSLIP_BENEFICIARY_ADDRESS`).
+   * Executes `refundSlip(slipId)` (`0%` protocol fee -> creator) + full forward transfer to
+   * `beneficiaryAddress` atomically in 1 Circle Paymaster / Simple7702 `executeBatch` (or
+   * sequentially via `walletClient`), preserving 0% protocol fee without leaving funds hot.
+   */
+  beneficiaryAddress?: Address;
 }
 
 export interface RefundSlipDirectResult {
   readonly txHash: Hex;
+  readonly sweepTxHash?: Hex;
   readonly slipId: bigint;
   readonly vault: VaultTag;
   readonly asset: SdkAssetSymbol;
+  readonly recipient?: Address;
   readonly refundedAmountUnits: bigint;
   readonly feeUnits: 0n;
   readonly transportTier: 'circle_paymaster' | 'direct_eoa';
@@ -2313,6 +2470,14 @@ export async function refundSlipDirect(
   const { publicClient, vault = ISSUE_VAULT, mutex = defaultSlipMutex } = options;
   const slipId = BigInt(options.slipId);
   const lockKey = SlipMutex.keyFor(vault, slipId);
+  const beneficiary = options.beneficiaryAddress
+    ? getAddress(options.beneficiaryAddress)
+    : undefined;
+  if (beneficiary && BLOCKED_PAYMENT_TARGETS.has(beneficiary.toLowerCase())) {
+    throw new SlipOperationError(
+      `Beneficiary destination ${beneficiary} is a blocked protocol or burn address.`,
+    );
+  }
 
   return mutex.runExclusive(lockKey, async () => {
     const state = await readOnChainSlip({ publicClient, slipId, vault });
@@ -2338,11 +2503,29 @@ export async function refundSlipDirect(
       functionName: 'refundSlip',
       args: [slipId],
     });
+    const refundCall: UserOpCall = { to: state.vaultAddress, value: 0n, data: rawCallData };
+    const needsForward = Boolean(
+      beneficiary && beneficiary.toLowerCase() !== state.refundBeneficiary.toLowerCase(),
+    );
+    const forwardCall: UserOpCall | null = needsForward
+      ? state.asset === 'ETH'
+        ? { to: beneficiary!, value: state.amount, data: '0x' }
+        : {
+            to: state.assetAddress,
+            value: 0n,
+            data: encodeFunctionData({
+              abi: ERC20_TRANSFER_ABI,
+              functionName: 'transfer',
+              args: [beneficiary!, state.amount],
+            }),
+          }
+      : null;
+    const calls: UserOpCall[] = forwardCall ? [refundCall, forwardCall] : [refundCall];
 
     if (options.paymasterSignerKey && (options.useCirclePaymaster || !options.walletClient)) {
       const pmRes = await executeViaCircleUsdcPaymaster({
         signerKey: options.paymasterSignerKey,
-        calls: [{ to: state.vaultAddress, data: rawCallData }],
+        calls,
         publicClient,
         bundlerUrls: options.bundlerUrls,
         bundlerFetch: options.bundlerFetch,
@@ -2353,6 +2536,7 @@ export async function refundSlipDirect(
         slipId,
         vault,
         asset: state.asset,
+        ...(beneficiary ? { recipient: beneficiary } : {}),
         refundedAmountUnits: state.amount,
         feeUnits: 0n,
         transportTier: 'circle_paymaster',
@@ -2374,6 +2558,36 @@ export async function refundSlipDirect(
       );
     }
 
+    if (forwardCall) {
+      const senderCode =
+        (await publicClient.getCode({ address: account.address }).catch(() => '0x')) ?? '0x';
+      const isDelegated7702 =
+        senderCode.toLowerCase() === CANONICAL_SIMPLE_7702_DELEGATION_CODE.toLowerCase();
+      if (isDelegated7702) {
+        const batchData = appendBuilderCodeSuffix(
+          encodeSimple7702Calls(calls),
+          DEFAULT_CRYPTOSLIP_BUILDER_CODE,
+        );
+        const batchTxHash = await options.walletClient.sendTransaction({
+          account,
+          chain: options.walletClient.chain ?? null,
+          to: account.address,
+          value: 0n,
+          data: batchData,
+        });
+        return {
+          txHash: batchTxHash,
+          slipId,
+          vault,
+          asset: state.asset,
+          ...(beneficiary ? { recipient: beneficiary } : {}),
+          refundedAmountUnits: state.amount,
+          feeUnits: 0n,
+          transportTier: 'direct_eoa',
+        };
+      }
+    }
+
     const attributed = appendBuilderCodeSuffix(rawCallData, DEFAULT_CRYPTOSLIP_BUILDER_CODE);
     const txHash = await options.walletClient.sendTransaction({
       account,
@@ -2383,11 +2597,27 @@ export async function refundSlipDirect(
       data: attributed,
     });
 
+    let sweepTxHash: Hex | undefined;
+    if (forwardCall) {
+      if (typeof publicClient.waitForTransactionReceipt === 'function') {
+        await publicClient.waitForTransactionReceipt({ hash: txHash }).catch(() => null);
+      }
+      sweepTxHash = await options.walletClient.sendTransaction({
+        account,
+        chain: options.walletClient.chain ?? null,
+        to: forwardCall.to,
+        value: forwardCall.value ?? 0n,
+        data: forwardCall.data,
+      });
+    }
+
     return {
       txHash,
+      ...(sweepTxHash ? { sweepTxHash } : {}),
       slipId,
       vault,
       asset: state.asset,
+      ...(beneficiary ? { recipient: beneficiary } : {}),
       refundedAmountUnits: state.amount,
       feeUnits: 0n,
       transportTier: 'direct_eoa',
@@ -2604,6 +2834,111 @@ export interface ReferralCreditWithdrawalResult {
   readonly txHashes: readonly Hex[];
 }
 
+interface SharedReferrerAccountOptions {
+  referrer?: Address;
+  walletClient?: BaseCompatibleWalletClient;
+  paymasterSignerKey?: Hex;
+}
+
+function resolveReferrerAccountAddress(options: SharedReferrerAccountOptions): Address {
+  if (options.referrer) return getAddress(options.referrer);
+  if (options.walletClient?.account) return getAddress(options.walletClient.account.address);
+  if (options.paymasterSignerKey) {
+    const pk = (
+      options.paymasterSignerKey.startsWith('0x')
+        ? options.paymasterSignerKey
+        : `0x${options.paymasterSignerKey}`
+    ) as Hex;
+    return getAddress(privateKeyToAccount(pk).address);
+  }
+  throw new SlipOperationError('referrer address, walletClient, or paymasterSignerKey is required.');
+}
+
+async function readReferralCreditsByAsset(
+  publicClient: BaseCompatiblePublicClient,
+  vAddr: Address,
+  referrerAddr: Address,
+  assets: readonly AnyAssetSymbol[],
+): Promise<Array<{ symbol: SdkAssetSymbol; tokenAddr: Address; credit: bigint }>> {
+  const uniqueAssets = [...new Set(assets.map((a) => normalizeSdkAsset(a)))];
+  return Promise.all(
+    uniqueAssets.map(async (sym) => {
+      const tokenAddr = assetAddress(sym);
+      const credit = await publicClient.readContract({
+        address: vAddr,
+        abi: CRYPTO_SLIP_VAULT_V32_ABI,
+        functionName: 'referralCredits',
+        args: [referrerAddr, tokenAddr],
+      });
+      return { symbol: sym, tokenAddr, credit };
+    }),
+  );
+}
+
+async function submitPaymasterOrWalletBatchCalls(input: {
+  publicClient: BaseCompatiblePublicClient;
+  calls: readonly UserOpCall[];
+  paymasterSignerKey?: Hex;
+  useCirclePaymaster?: boolean;
+  bundlerUrls?: readonly string[];
+  bundlerFetch?: BundlerFetchFn;
+  walletClient?: BaseCompatibleWalletClient;
+  onStatus?: (msg: string) => void;
+}): Promise<Hex[]> {
+  if (input.calls.length === 0) return [];
+
+  if (input.paymasterSignerKey && (input.useCirclePaymaster || !input.walletClient)) {
+    const pmRes = await executeViaCircleUsdcPaymaster({
+      signerKey: input.paymasterSignerKey,
+      calls: input.calls,
+      publicClient: input.publicClient,
+      bundlerUrls: input.bundlerUrls,
+      bundlerFetch: input.bundlerFetch,
+      onStatus: input.onStatus,
+    });
+    return [pmRes.txHash];
+  }
+
+  if (!input.walletClient?.account) {
+    throw new SlipOperationError('walletClient with account (or paymasterSignerKey) is required.');
+  }
+
+  const account = input.walletClient.account;
+  const senderCode =
+    (await input.publicClient.getCode({ address: account.address }).catch(() => '0x')) ?? '0x';
+  const isDelegated7702 =
+    senderCode.toLowerCase() === CANONICAL_SIMPLE_7702_DELEGATION_CODE.toLowerCase();
+
+  if (input.calls.length > 1 && isDelegated7702) {
+    const batchData = appendBuilderCodeSuffix(
+      encodeSimple7702Calls(input.calls),
+      DEFAULT_CRYPTOSLIP_BUILDER_CODE,
+    );
+    const txHash = await input.walletClient.sendTransaction({
+      account,
+      chain: input.walletClient.chain ?? null,
+      to: account.address,
+      value: 0n,
+      data: batchData,
+    });
+    return [txHash];
+  }
+
+  const txHashes: Hex[] = [];
+  for (const call of input.calls) {
+    const attributed = appendBuilderCodeSuffix(call.data, DEFAULT_CRYPTOSLIP_BUILDER_CODE);
+    const txHash = await input.walletClient.sendTransaction({
+      account,
+      chain: input.walletClient.chain ?? null,
+      to: call.to,
+      value: 0n,
+      data: attributed,
+    });
+    txHashes.push(txHash);
+  }
+  return txHashes;
+}
+
 /**
  * Reads accumulated `0.25%` lifetime `referralCredits[referrer][asset]` across canonical Base assets
  * (`USDC`, `cbBTC`, `ETH`, `NARA`) and withdraws all non-zero balances to `to` in 1 Circle Paymaster
@@ -2621,42 +2956,14 @@ export async function withdrawReferralCredits(
     throw new SlipOperationError(`withdrawReferralCredits requires a V3.2 vault ('v33' or 'v32').`);
   }
 
-  const referrerAddr = options.referrer
-    ? getAddress(options.referrer)
-    : options.walletClient?.account
-      ? getAddress(options.walletClient.account.address)
-      : options.paymasterSignerKey
-        ? getAddress(
-            privateKeyToAccount(
-              (options.paymasterSignerKey.startsWith('0x')
-                ? options.paymasterSignerKey
-                : `0x${options.paymasterSignerKey}`) as Hex,
-            ).address,
-          )
-        : (() => {
-            throw new SlipOperationError('referrer address, walletClient, or paymasterSignerKey is required.');
-          })();
-
+  const referrerAddr = resolveReferrerAccountAddress(options);
   const destination = options.to ? getAddress(options.to) : referrerAddr;
   if (BLOCKED_PAYMENT_TARGETS.has(destination.toLowerCase())) {
     throw new SlipOperationError(`Destination ${destination} is a blocked address.`);
   }
 
   const vAddr = vaultAddress(vault);
-  const uniqueAssets = [...new Set(assets.map((a) => normalizeSdkAsset(a)))];
-
-  const balances = await Promise.all(
-    uniqueAssets.map(async (sym) => {
-      const tokenAddr = assetAddress(sym);
-      const credit = await publicClient.readContract({
-        address: vAddr,
-        abi: CRYPTO_SLIP_VAULT_V32_ABI,
-        functionName: 'referralCredits',
-        args: [referrerAddr, tokenAddr],
-      });
-      return { symbol: sym, tokenAddr, credit };
-    }),
-  );
+  const balances = await readReferralCreditsByAsset(publicClient, vAddr, referrerAddr, assets);
 
   const nonZero = balances.filter((b) => b.credit > 0n);
   const withdrawnByAsset: Partial<Record<SdkAssetSymbol, bigint>> = {};
@@ -2683,66 +2990,16 @@ export async function withdrawReferralCredits(
     }),
   }));
 
-  if (options.paymasterSignerKey && (options.useCirclePaymaster || !options.walletClient)) {
-    const pmRes = await executeViaCircleUsdcPaymaster({
-      signerKey: options.paymasterSignerKey,
-      calls,
-      publicClient,
-      bundlerUrls: options.bundlerUrls,
-      bundlerFetch: options.bundlerFetch,
-      onStatus: options.onStatus,
-    });
-    return {
-      vault,
-      referrer: referrerAddr,
-      to: destination,
-      withdrawnByAsset,
-      txHashes: [pmRes.txHash],
-    };
-  }
-
-  if (!options.walletClient?.account) {
-    throw new SlipOperationError('walletClient with account (or paymasterSignerKey) is required.');
-  }
-
-  const account = options.walletClient.account;
-  const senderCode = (await publicClient.getCode({ address: account.address }).catch(() => '0x')) ?? '0x';
-  const isDelegated7702 =
-    senderCode.toLowerCase() === '0xef0100e6cae83bde06e4c305530e199d7217f42808555b';
-
-  if (calls.length > 1 && isDelegated7702) {
-    const batchData = appendBuilderCodeSuffix(
-      encodeSimple7702Calls(calls),
-      DEFAULT_CRYPTOSLIP_BUILDER_CODE,
-    );
-    const txHash = await options.walletClient.sendTransaction({
-      account,
-      chain: options.walletClient.chain ?? null,
-      to: account.address,
-      value: 0n,
-      data: batchData,
-    });
-    return {
-      vault,
-      referrer: referrerAddr,
-      to: destination,
-      withdrawnByAsset,
-      txHashes: [txHash],
-    };
-  }
-
-  const txHashes: Hex[] = [];
-  for (const call of calls) {
-    const attributed = appendBuilderCodeSuffix(call.data, DEFAULT_CRYPTOSLIP_BUILDER_CODE);
-    const txHash = await options.walletClient.sendTransaction({
-      account,
-      chain: options.walletClient.chain ?? null,
-      to: call.to,
-      value: 0n,
-      data: attributed,
-    });
-    txHashes.push(txHash);
-  }
+  const txHashes = await submitPaymasterOrWalletBatchCalls({
+    publicClient,
+    calls,
+    paymasterSignerKey: options.paymasterSignerKey,
+    useCirclePaymaster: options.useCirclePaymaster,
+    bundlerUrls: options.bundlerUrls,
+    bundlerFetch: options.bundlerFetch,
+    walletClient: options.walletClient,
+    onStatus: options.onStatus,
+  });
 
   return {
     vault,
@@ -2751,4 +3008,421 @@ export async function withdrawReferralCredits(
     withdrawnByAsset,
     txHashes,
   };
+}
+
+// ============================================================================
+// 9. `claimReferralAsSlip()` — Compound Accumulated Referral Credits at 0% Fee
+// ============================================================================
+
+export interface PreparedReferralSlip {
+  readonly asset: SdkAssetSymbol;
+  readonly tokenAddress: Address;
+  readonly amount: bigint;
+  readonly claimPrivateKey: Hex;
+  readonly claimSigner: Address;
+  readonly cancelLockedUntil: bigint;
+}
+
+export interface ClaimReferralAsSlipOptions {
+  publicClient: BaseCompatiblePublicClient;
+  referrer?: Address;
+  assets?: readonly AnyAssetSymbol[];
+  vault?: VaultTag;
+  cancelLockedUntil?: bigint | number;
+  deriveSignerForAsset?: (asset: SdkAssetSymbol) => Hex | Promise<Hex>;
+  onBeforeBroadcast?: (prepared: readonly PreparedReferralSlip[]) => void;
+  walletClient?: BaseCompatibleWalletClient;
+  paymasterSignerKey?: Hex;
+  useCirclePaymaster?: boolean;
+  bundlerUrls?: readonly string[];
+  bundlerFetch?: BundlerFetchFn;
+  onStatus?: (msg: string) => void;
+}
+
+export interface CompoundedReferralSlip {
+  readonly slipId: bigint;
+  readonly vault: VaultTag;
+  readonly asset: SdkAssetSymbol;
+  readonly amount: bigint;
+  readonly claimPrivateKey: Hex;
+  readonly claimSigner: Address;
+  readonly cancelLockedUntil: bigint;
+  readonly txHash?: Hex;
+}
+
+export interface ClaimReferralAsSlipResult {
+  readonly vault: VaultTag;
+  readonly referrer: Address;
+  readonly createdSlips: readonly CompoundedReferralSlip[];
+  readonly skippedBelowMinimumByAsset: Readonly<Partial<Record<SdkAssetSymbol, bigint>>>;
+  readonly txHashes: readonly Hex[];
+}
+
+/**
+ * Converts eligible (`>= minSlipAmount`) `referralCredits[referrer][asset]` directly into active
+ * protocol slips at `0%` fee via `CryptoSlipProtocolV32.claimReferralAsSlip` (`Simple7702Account`
+ * batch UserOp or direct Base tx). Dust balances below vault minimum stay untouched in `referralCredits`.
+ */
+export async function claimReferralAsSlip(
+  options: ClaimReferralAsSlipOptions,
+): Promise<ClaimReferralAsSlipResult> {
+  const {
+    publicClient,
+    vault = ISSUE_VAULT,
+    assets = ['USDC', 'cbBTC', 'ETH', 'NARA'],
+  } = options;
+  if (!isV32ProtocolVault(vault)) {
+    throw new SlipOperationError(`claimReferralAsSlip requires a V3.2 vault ('v33' or 'v32').`);
+  }
+
+  const cancelLockedUntil = BigInt(options.cancelLockedUntil ?? 0);
+  if (cancelLockedUntil < 0n || cancelLockedUntil > 0xffffffffffffn) {
+    throw new SlipOperationError('cancelLockedUntil must fit within uint48.');
+  }
+
+  const referrerAddr = resolveReferrerAccountAddress(options);
+  const vAddr = vaultAddress(vault);
+  const balances = await readReferralCreditsByAsset(publicClient, vAddr, referrerAddr, assets);
+
+  const skippedBelowMinimumByAsset: Partial<Record<SdkAssetSymbol, bigint>> = {};
+  const prepared: PreparedReferralSlip[] = [];
+
+  for (const entry of balances) {
+    if (entry.credit <= 0n) continue;
+    const minUnits = minSlipAmount(entry.symbol, vault);
+    if (entry.credit < minUnits) {
+      skippedBelowMinimumByAsset[entry.symbol] = entry.credit;
+      continue;
+    }
+    const rawKey = options.deriveSignerForAsset
+      ? await options.deriveSignerForAsset(entry.symbol)
+      : generatePrivateKey();
+    const claimPrivateKey = (rawKey.startsWith('0x') ? rawKey : `0x${rawKey}`) as Hex;
+    const claimSigner = getAddress(privateKeyToAccount(claimPrivateKey).address);
+    prepared.push({
+      asset: entry.symbol,
+      tokenAddress: entry.tokenAddr,
+      amount: entry.credit,
+      claimPrivateKey,
+      claimSigner,
+      cancelLockedUntil,
+    });
+  }
+
+  if (prepared.length === 0) {
+    return {
+      vault,
+      referrer: referrerAddr,
+      createdSlips: [],
+      skippedBelowMinimumByAsset,
+      txHashes: [],
+    };
+  }
+
+  options.onBeforeBroadcast?.(prepared);
+
+  const calls: UserOpCall[] = prepared.map((p) => ({
+    to: vAddr,
+    data: encodeFunctionData({
+      abi: CRYPTO_SLIP_VAULT_V32_ABI,
+      functionName: 'claimReferralAsSlip',
+      args: [p.tokenAddress, p.claimSigner, Number(cancelLockedUntil)],
+    }),
+  }));
+
+  const txHashes = await submitPaymasterOrWalletBatchCalls({
+    publicClient,
+    calls,
+    paymasterSignerKey: options.paymasterSignerKey,
+    useCirclePaymaster: options.useCirclePaymaster,
+    bundlerUrls: options.bundlerUrls,
+    bundlerFetch: options.bundlerFetch,
+    walletClient: options.walletClient,
+    onStatus: options.onStatus,
+  });
+
+  const preparedByToken = new Map<string, PreparedReferralSlip>(
+    prepared.map((p) => [p.tokenAddress.toLowerCase(), p]),
+  );
+  const createdSlips: CompoundedReferralSlip[] = [];
+
+  for (const txHash of txHashes) {
+    const receipt =
+      typeof publicClient.waitForTransactionReceipt === 'function'
+        ? await publicClient.waitForTransactionReceipt({ hash: txHash }).catch(() => null)
+        : null;
+    if (!receipt?.logs) continue;
+    for (const log of receipt.logs) {
+      if (log.address.toLowerCase() !== vAddr.toLowerCase()) continue;
+      try {
+        const parsed = decodeEventLog({
+          abi: CRYPTO_SLIP_VAULT_V32_ABI,
+          data: log.data,
+          topics: log.topics as [Hex, ...Hex[]],
+        });
+        if (parsed.eventName !== 'ReferralClaimedAsSlip') continue;
+        if (parsed.args.referrer.toLowerCase() !== referrerAddr.toLowerCase()) continue;
+        const tokenKey = parsed.args.asset.toLowerCase();
+        const item = preparedByToken.get(tokenKey);
+        if (!item) continue;
+        preparedByToken.delete(tokenKey);
+        createdSlips.push({
+          slipId: parsed.args.slipId,
+          vault,
+          asset: item.asset,
+          amount: parsed.args.amount,
+          claimPrivateKey: item.claimPrivateKey,
+          claimSigner: item.claimSigner,
+          cancelLockedUntil: item.cancelLockedUntil,
+          txHash,
+        });
+      } catch {
+        // ignore non-matching logs
+      }
+    }
+  }
+
+  return {
+    vault,
+    referrer: referrerAddr,
+    createdSlips,
+    skippedBelowMinimumByAsset,
+    txHashes,
+  };
+}
+
+// ============================================================================
+// 10. `bindPartnerReferrer()` — Idempotent Partner Referral Connector
+// ============================================================================
+
+export interface BindPartnerReferrerOptions extends SharedTransportExecutionOptions {
+  publicClient: BaseCompatiblePublicClient;
+  partnerSlipUrl: string;
+  operatorPrivateKey: Hex;
+  /** Default `'claim'` (works gaslessly on 0.000001 NARA v33 slips); `'keep'` rotates claimSigner instead. */
+  strategy?: 'claim' | 'keep';
+  /** Default `true`: spent/invalid partner slips return `{ status: 'skipped', bound: false }` cleanly. */
+  nonFatal?: boolean;
+  mutex?: SlipMutex;
+}
+
+export interface BindPartnerReferrerResult {
+  readonly status: 'bound' | 'already_bound' | 'skipped';
+  readonly bound: boolean;
+  readonly zeroGasNoOp: boolean;
+  readonly operatorAddress: Address;
+  readonly referrer?: Address;
+  readonly vault?: VaultTag;
+  readonly slipId?: bigint;
+  readonly txHash?: Hex;
+  readonly reason?: string;
+}
+
+/**
+ * Idempotently binds an external bot/tool operator wallet to a partner referrer on Base using a
+ * funded micro-minimum slip (e.g. `0.000001 NARA` = `1e12` units on `v33`).
+ * Performs a 0-gas `referrerOf(operatorAddress)` view check first and returns early if already bound.
+ */
+export async function bindPartnerReferrer(
+  options: BindPartnerReferrerOptions,
+): Promise<BindPartnerReferrerResult> {
+  const nonFatal = options.nonFatal !== false;
+  const strategy = options.strategy ?? 'claim';
+  const rawOpKey = options.operatorPrivateKey.trim();
+  const opPk = (rawOpKey.startsWith('0x') ? rawOpKey : `0x${rawOpKey}`) as Hex;
+  const operatorAddress = getAddress(privateKeyToAccount(opPk).address);
+
+  const failOrSkip = (
+    reason: string,
+    extra?: { vault?: VaultTag; slipId?: bigint; txHash?: Hex; zeroGasNoOp?: boolean },
+  ): BindPartnerReferrerResult => {
+    const safeReason = redactSecretsFromToolOutput(reason);
+    if (!nonFatal) throw new SlipOperationError(safeReason);
+    return {
+      status: 'skipped',
+      bound: false,
+      zeroGasNoOp: extra?.zeroGasNoOp ?? true,
+      operatorAddress,
+      ...(extra?.vault ? { vault: extra.vault } : {}),
+      ...(extra?.slipId !== undefined ? { slipId: extra.slipId } : {}),
+      ...(extra?.txHash ? { txHash: extra.txHash } : {}),
+      reason: safeReason,
+    };
+  };
+
+  let parsed;
+  try {
+    parsed = parseSlipUrl(options.partnerSlipUrl);
+  } catch (err) {
+    return failOrSkip(`Invalid partner slip URL (${describeErrorWithoutKeys(err)}).`);
+  }
+  if (!parsed || !parsed.claimKey || !parsed.claimAddress || !isV32ProtocolVault(parsed.vault)) {
+    return failOrSkip('Partner slip URL must be a valid open V3.2/V3.3 claim slip link.');
+  }
+
+  const vAddr = vaultAddress(parsed.vault);
+  let slipId: bigint;
+  try {
+    slipId = BigInt(parsed.id);
+  } catch {
+    return failOrSkip('Partner slip URL has an invalid slipId.', { vault: parsed.vault });
+  }
+  if (slipId <= 0n) {
+    return failOrSkip('Partner slip URL has a non-positive slipId.', { vault: parsed.vault });
+  }
+
+  try {
+    const existingReferrer = await options.publicClient.readContract({
+      address: vAddr,
+      abi: CRYPTO_SLIP_VAULT_V32_ABI,
+      functionName: 'referrerOf',
+      args: [operatorAddress],
+    });
+    if (existingReferrer && existingReferrer !== ZERO_ADDRESS) {
+      return {
+        status: 'already_bound',
+        bound: true,
+        zeroGasNoOp: true,
+        operatorAddress,
+        referrer: getAddress(existingReferrer),
+        vault: parsed.vault,
+        slipId,
+      };
+    }
+  } catch (err) {
+    return failOrSkip(`Could not read referrerOf on ${parsed.vault}: ${describeErrorWithoutKeys(err)}`, {
+      vault: parsed.vault,
+      slipId,
+    });
+  }
+
+  let state: OnChainSlipRecord;
+  try {
+    state = await readOnChainSlip({
+      publicClient: options.publicClient,
+      slipId,
+      vault: parsed.vault,
+    });
+  } catch (err) {
+    return failOrSkip(`Could not read partner slip #${slipId.toString()}: ${describeErrorWithoutKeys(err)}`, {
+      vault: parsed.vault,
+      slipId,
+    });
+  }
+
+  if (state.status !== SlipStatus.ACTIVE) {
+    return failOrSkip(`Partner slip #${slipId.toString()} is not active (status=${state.status}).`, {
+      vault: parsed.vault,
+      slipId,
+    });
+  }
+  if (state.claimSigner.toLowerCase() !== parsed.claimAddress.toLowerCase()) {
+    return failOrSkip(`Partner slip #${slipId.toString()} key does not match on-chain signer.`, {
+      vault: parsed.vault,
+      slipId,
+    });
+  }
+  if (state.creator === ZERO_ADDRESS || state.creator.toLowerCase() === operatorAddress.toLowerCase()) {
+    return failOrSkip(`Partner slip #${slipId.toString()} creator cannot refer this operator.`, {
+      vault: parsed.vault,
+      slipId,
+    });
+  }
+
+  const minBindUnits =
+    parsed.vault === 'v33'
+      ? REFERRAL_BIND_MINIMUMS_V33[state.asset]
+      : minSlipAmount(state.asset, parsed.vault);
+  if (state.amount < minBindUnits) {
+    return failOrSkip(
+      `Partner slip #${slipId.toString()} amount (${state.amount.toString()}) is below referral bind minimum (${minBindUnits.toString()}).`,
+      { vault: parsed.vault, slipId },
+    );
+  }
+
+  try {
+    const sharedTransport = {
+      mode: options.mode ?? 'agent',
+      ...(options.telegramInitData ? { telegramInitData: options.telegramInitData } : {}),
+      ...(options.partnerKey ? { partnerKey: options.partnerKey } : {}),
+      ...(options.relayClient ? { relayClient: options.relayClient } : {}),
+      paymasterSignerKey: options.paymasterSignerKey ?? opPk,
+      ...(options.bundlerUrls ? { bundlerUrls: options.bundlerUrls } : {}),
+      ...(options.bundlerFetch ? { bundlerFetch: options.bundlerFetch } : {}),
+      ...(options.walletClient ? { walletClient: options.walletClient } : {}),
+      ...(options.directBroadcast ? { directBroadcast: options.directBroadcast } : {}),
+      ...(options.onStatus ? { onStatus: options.onStatus } : {}),
+    };
+
+    if (strategy === 'keep') {
+      const kept = await keepSlip({
+        ...sharedTransport,
+        publicClient: options.publicClient,
+        slipId,
+        vault: parsed.vault,
+        claimSigner: parsed.claimKey,
+        userMainWallet: operatorAddress,
+        recoveryMasterKey: opPk,
+        isBootKeep: true,
+        bindReferrerOnKeep: true,
+        referralConsentSigner: opPk,
+        allowHumanRelayInAgentMode: options.allowHumanRelayInAgentMode ?? true,
+        mutex: options.mutex,
+      });
+      if (!kept.attachedReferralConsent) {
+        return failOrSkip(
+          `Partner Keep for slip #${slipId.toString()} succeeded without 130B direct ReferralConsent.`,
+          { vault: parsed.vault, slipId, txHash: kept.txHash, zeroGasNoOp: false },
+        );
+      }
+      return {
+        status: 'bound',
+        bound: true,
+        zeroGasNoOp: false,
+        operatorAddress,
+        referrer: state.creator,
+        vault: parsed.vault,
+        slipId,
+        txHash: kept.txHash,
+      };
+    }
+
+    const claimed = await claimSlip({
+      ...sharedTransport,
+      publicClient: options.publicClient,
+      slipId,
+      vault: parsed.vault,
+      claimSigner: parsed.claimKey,
+      recipient: operatorAddress,
+      recipientSigner: opPk,
+      allowHumanRelayInAgentMode:
+        options.allowHumanRelayInAgentMode ??
+        Boolean(
+          options.relayClient ||
+            (!options.walletClient && !options.directBroadcast && !options.bundlerFetch),
+        ),
+      mutex: options.mutex,
+    });
+    if (!claimed.attachedReferralConsent && !options.walletClient && !options.directBroadcast) {
+      return failOrSkip(
+        `Partner claim for slip #${slipId.toString()} completed without referral consent.`,
+        { vault: parsed.vault, slipId, txHash: claimed.txHash, zeroGasNoOp: false },
+      );
+    }
+    return {
+      status: 'bound',
+      bound: true,
+      zeroGasNoOp: false,
+      operatorAddress,
+      referrer: state.creator,
+      vault: parsed.vault,
+      slipId,
+      txHash: claimed.txHash,
+    };
+  } catch (err) {
+    return failOrSkip(
+      `Partner referral bind failed for slip #${slipId.toString()}: ${describeErrorWithoutKeys(err)}`,
+      { vault: parsed.vault, slipId, zeroGasNoOp: false },
+    );
+  }
 }

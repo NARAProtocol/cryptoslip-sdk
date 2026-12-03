@@ -1,6 +1,6 @@
 {
   "name": "@cryptoslip/sdk",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Official TypeScript SDK for CryptoSLIP Protocol V3.2 on Base Mainnet (8453)",
   "license": "MIT",
   "homepage": "https://slip.naraprotocol.io",
@@ -34,6 +34,7 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": "./dist/cli.js",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -90,10 +91,23 @@
     "./policy": {
       "types": "./dist/policy.d.ts",
       "default": "./dist/policy.js"
+    },
+    "./escape": {
+      "types": "./dist/escape.d.ts",
+      "default": "./dist/escape.js"
+    },
+    "./compactPacket": {
+      "types": "./dist/compactPacket.d.ts",
+      "default": "./dist/compactPacket.js"
+    },
+    "./pq": {
+      "types": "./dist/pq.d.ts",
+      "default": "./dist/pq.js"
     }
   },
   "files": [
     "dist",
+    "escape",
     "README.md",
     "LICENSE"
   ],

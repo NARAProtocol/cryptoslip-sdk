@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { hmac } from '@noble/hashes/hmac';
 import { sha256 } from '@noble/hashes/sha256';
+import * as scryptMod from 'scrypt-js';
 import {
   bytesToBigInt,
   bytesToHex,
@@ -12,12 +13,17 @@ import {
   hexToBytes,
   keccak256,
   parseAbiParameters,
+  stringToBytes,
   stringToHex,
   type Address,
   type Hex,
   type LocalAccount,
   type WalletClient,
 } from 'viem';
+
+const scryptKdf: typeof scryptMod.scrypt =
+  (scryptMod as unknown as { default?: { scrypt: typeof scryptMod.scrypt } }).default?.scrypt ??
+  scryptMod.scrypt;
 import { privateKeyToAccount, privateKeyToAddress } from 'viem/accounts';
 import {
   BASE_CHAIN_ID,
@@ -41,7 +47,9 @@ const CREATED_RECOVERY_PURPOSE = 'CryptoSLIP/created-slip-recovery/v1';
 const MINT_NONCE_KEY_PURPOSE = 'CryptoSLIP/mint-nonce-key/v1';
 const CHILD_SLIP_KEY_PURPOSE = 'CryptoSLIP/child-slip-key/v1';
 const SPLIT_CHANGE_RECOVERY_PURPOSE = 'CryptoSLIP/split-change-recovery/v1';
+const LINK_SALTED_KEEP_PURPOSE = 'CryptoSLIP/link-salted-keep/v1';
 export const MAX_KEPT_SLIP_HOPS = 5;
+export const MIN_LINK_KEEP_PASSPHRASE_LENGTH = 8;
 
 export type ChildSlipOpTag =
   | 'swap_out'
@@ -436,6 +444,7 @@ export function computeEip712DomainSeparator(domain: EIP712DomainConfig): Hex {
 export function getVaultDomain(
   vaultOrContract: VaultTag | Address = ISSUE_VAULT,
   chainId: number = BASE_CHAIN_ID,
+  domainVersion?: '2' | '3',
 ): EIP712DomainConfig {
   if (
     vaultOrContract === 'v33' ||
@@ -446,7 +455,7 @@ export function getVaultDomain(
     const info = VAULTS[vaultOrContract];
     return {
       name: info.domainName,
-      version: info.domainVersion,
+      version: domainVersion ?? info.domainVersion,
       chainId,
       verifyingContract: info.address,
     };
@@ -455,7 +464,7 @@ export function getVaultDomain(
   const tag = vaultTagForAddress(checksummed);
   return {
     name: 'Crypto Slip Protocol',
-    version: tag ? VAULTS[tag].domainVersion : '3',
+    version: domainVersion ?? (tag ? VAULTS[tag].domainVersion : '3'),
     chainId,
     verifyingContract: checksummed,
   };
@@ -881,10 +890,15 @@ export interface BuildCashPermitInput {
   relayer?: Address;
   vault?: VaultTag | Address;
   chainId?: number;
+  domainVersion?: '2' | '3';
 }
 
 export function buildCashPermitTypedData(input: BuildCashPermitInput) {
-  const domain = getVaultDomain(input.vault ?? ISSUE_VAULT, input.chainId ?? BASE_CHAIN_ID);
+  const domain = getVaultDomain(
+    input.vault ?? ISSUE_VAULT,
+    input.chainId ?? BASE_CHAIN_ID,
+    input.domainVersion,
+  );
   const message = {
     slipId: BigInt(input.slipId),
     recipient: getAddress(input.recipient),
@@ -979,10 +993,15 @@ export interface BuildSplitPermitInput {
   relayer?: Address;
   vault?: VaultTag | Address;
   chainId?: number;
+  domainVersion?: '2' | '3';
 }
 
 export function buildSplitPermitTypedData(input: BuildSplitPermitInput) {
-  const domain = getVaultDomain(input.vault ?? ISSUE_VAULT, input.chainId ?? BASE_CHAIN_ID);
+  const domain = getVaultDomain(
+    input.vault ?? ISSUE_VAULT,
+    input.chainId ?? BASE_CHAIN_ID,
+    input.domainVersion,
+  );
   const message = {
     slipId: BigInt(input.slipId),
     paymentAmount: input.paymentAmount,
@@ -1991,4 +2010,99 @@ export function deriveNextSlipHolderKey(
   throw new Error(
     'Maximum consecutive re-keeps reached for this slip. Claim it to your wallet or split into a new slip.',
   );
+}
+
+const LINK_KEEP_SALT_PARAMS = parseAbiParameters('string, uint256, address, uint256, bytes32');
+const LINK_KEEP_KEY_PARAMS = parseAbiParameters('string, uint256, address, uint256, uint256');
+
+export interface DeriveLinkPassphraseKeptKeyInput {
+  linkClaimKey: Hex | string;
+  passphrase: string;
+  vault: VaultTag;
+  slipId: string | bigint | number;
+  forbiddenAddresses?: Iterable<string>;
+}
+
+/**
+ * Link-Salted Trapdoor Keep (`CryptoSLIP/link-salted-keep/v1`):
+ * Byte-for-byte compatible with `client/src/lib/keptSlipRecovery.ts:deriveLinkPassphraseKeptKey`.
+ * Combines the 256-bit `linkClaimKey` from the chat URL `#` fragment with a user-chosen
+ * passphrase (`>= 8` chars) via `scrypt` (`N=16384, r=8, p=1`) + `HMAC-SHA256`.
+ */
+export async function deriveLinkPassphraseKeptKey(
+  params: DeriveLinkPassphraseKeptKeyInput,
+): Promise<Hex> {
+  const vaultAddr = vaultAddress(params.vault);
+  const rawId = typeof params.slipId === 'string' ? params.slipId.trim() : String(params.slipId);
+  if (!/^\d+$/.test(rawId)) {
+    throw new Error('Invalid original slip number.');
+  }
+  const id = BigInt(rawId);
+  if (id <= 0n || id >= 1n << 256n) {
+    throw new Error('Invalid original slip number.');
+  }
+
+  const rawLinkPk = (params.linkClaimKey || '').trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(rawLinkPk)) {
+    throw new Error('Invalid secp256k1 linkClaimKey (expected 32 bytes).');
+  }
+  const cleanLinkPk = `0x${rawLinkPk}` as Hex;
+  const linkScalar = BigInt(cleanLinkPk);
+  if (linkScalar <= 0n || linkScalar >= SECP256K1_ORDER) {
+    throw new Error('Link claim key scalar is outside valid secp256k1 range.');
+  }
+  const linkAddress = privateKeyToAddress(cleanLinkPk);
+
+  const normalizedPass = (params.passphrase || '').normalize('NFKC').trim();
+  if (normalizedPass.length < MIN_LINK_KEEP_PASSPHRASE_LENGTH) {
+    throw new Error(`Passphrase must be at least ${MIN_LINK_KEEP_PASSPHRASE_LENGTH} characters.`);
+  }
+  if (/^\d+$/.test(normalizedPass) || /^(.)\1+$/.test(normalizedPass)) {
+    throw new Error('Use a passphrase with letters and numbers, at least 8 characters.');
+  }
+
+  const forbidden = new Set<string>([linkAddress.toLowerCase()]);
+  for (const addrOrKey of params.forbiddenAddresses ?? []) {
+    const norm = normalizeIdentifierToAddressLower(addrOrKey);
+    if (norm) forbidden.add(norm);
+  }
+
+  const saltDigest = keccak256(
+    encodeAbiParameters(LINK_KEEP_SALT_PARAMS, [
+      'cryptoslip-link-keep-salt-v1',
+      BigInt(BASE_CHAIN_ID),
+      vaultAddr,
+      id,
+      cleanLinkPk,
+    ]),
+  );
+  const passBytes = stringToBytes(`cryptoslip-link-keep-pass-v1:${normalizedPass}`);
+  const saltBytes = hexToBytes(saltDigest);
+  let seedBytes: Uint8Array | null = null;
+
+  try {
+    seedBytes = await scryptKdf(passBytes, saltBytes, 1 << 14, 8, 1, 32);
+    for (let counter = 0; counter < 256; counter++) {
+      const encoded = encodeAbiParameters(LINK_KEEP_KEY_PARAMS, [
+        LINK_SALTED_KEEP_PURPOSE,
+        BigInt(BASE_CHAIN_ID),
+        vaultAddr,
+        id,
+        BigInt(counter),
+      ]);
+      const mac = hmac(sha256, seedBytes, hexToBytes(encoded));
+      const scalar = bytesToBigInt(mac);
+      if (scalar > 0n && scalar < SECP256K1_ORDER) {
+        const candidateKey = bytesToHex(mac);
+        if (!forbidden.has(privateKeyToAddress(candidateKey).toLowerCase())) {
+          return candidateKey;
+        }
+      }
+    }
+    throw new Error('Could not prepare passphrase-protected slip. Nothing was submitted.');
+  } finally {
+    passBytes.fill(0);
+    saltBytes.fill(0);
+    if (seedBytes) seedBytes.fill(0);
+  }
 }

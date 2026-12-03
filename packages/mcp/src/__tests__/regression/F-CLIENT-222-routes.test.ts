@@ -434,13 +434,17 @@ describe('F-CLIENT-222 routes: a cancelled payout keeps its keys, and a retry de
     // A new process starts from the file as it was when the old one died.
     fs.writeFileSync(statePath, snapshot);
     const restarted = payoutVault(chain, { stateFilePath: statePath, walletKey }).vault;
+    const beforeReplay = restarted.policy.getSnapshot();
+    expect(beforeReplay.spendsInLastMinute).toBe(1);
     expect((await restarted.getStatus()).heldPayouts.slips).toBe(1);
     const body = await restarted.payHuman(args);
     expect(body.replayed).toBe(true);
     expect(body.txHash).toBeUndefined();
     expect(keyAddressesIn(body.outboundSlipUrl)).toContain(chain.payoutSlips()[0]!.claimSigner.toLowerCase());
     expect(chain.executorCalls()).toBe(1);
-    expect(restarted.policy.getSnapshot().spendsInLastMinute).toBe(0);
+    const afterReplay = restarted.policy.getSnapshot();
+    expect(afterReplay.spendsInLastMinute).toBe(beforeReplay.spendsInLastMinute);
+    expect(afterReplay.spentDailyUsdMicro).toBe(beforeReplay.spentDailyUsdMicro);
   });
 
   it('F-CLIENT-222 route 17: a second process on the same state file: a payout of one server that failed after its send keeps its key in the file while the other server pays and writes, and a restart replays it without paying again', async () => {
