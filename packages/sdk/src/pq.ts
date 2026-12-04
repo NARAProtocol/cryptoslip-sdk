@@ -11,7 +11,11 @@ import {
   type Hex,
 } from 'viem';
 import { BASE_CHAIN_ID, ZERO_ADDRESS } from './constants.js';
-import { parseRecoveryShare } from './escape.js';
+import {
+  combineSharesToBytes32,
+  splitSecretBytes32ToShares2of3,
+  splitSecretBytes32ToShares3of5,
+} from './escape.js';
 
 export const WOTS_W = 16 as const;
 export const WOTS_MSG_LEN = 64 as const;
@@ -455,6 +459,7 @@ export function encodePqSpendCalldata(
 export function signWotsSpend(
   keypair: Pick<WotsKeypair, 'masterSeed' | 'pubSeed'> & { pqRoot?: Hex },
   params: PqSpendParams,
+  opts?: { allowUnsafeReuse?: boolean },
 ): SignedPqSpend {
   const pubSeed = normalizeBytes32Hex(keypair.pubSeed, 'pubSeed');
   const pqRoot = keypair.pqRoot
@@ -483,6 +488,7 @@ export function signWotsSpend(
   const signature = signWotsDigest(
     { masterSeed: keypair.masterSeed, pubSeed, pqRoot },
     spendDigest,
+    opts,
   );
   const calldata = encodePqSpendCalldata(
     { ...normalizedParams, vaultAddress: to, chainId },
@@ -503,128 +509,35 @@ export function signWotsSpend(
 }
 
 // ============================================================================
-// Arbitrary-32B CS23-Compatible 2-of-3 Share Split & Combine for WOTS+ Seeds
+// Arbitrary-32B CS23 / CS35 Share Split & Combine for WOTS+ Seeds
 // ============================================================================
 
-const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-
-function gfMul256(a: number, b: number): number {
-  let p = 0;
-  let x = a & 0xff;
-  let y = b & 0xff;
-  for (let i = 0; i < 8; i++) {
-    if (y & 1) p ^= x;
-    const hi = x & 0x80;
-    x = (x << 1) & 0xff;
-    if (hi) x ^= 0x1b;
-    y >>= 1;
-  }
-  return p;
-}
-
-function gfInv256(a: number): number {
-  let res = 1;
-  let b = a & 0xff;
-  let e = 254;
-  while (e > 0) {
-    if (e & 1) res = gfMul256(res, b);
-    b = gfMul256(b, b);
-    e >>= 1;
-  }
-  return res;
-}
-
-function crc16Ccitt(bytes: Uint8Array, len: number): number {
-  let crc = 0xffff;
-  for (let i = 0; i < len; i++) {
-    crc ^= ((bytes[i] ?? 0) & 0xff) << 8;
-    for (let b = 0; b < 8; b++) {
-      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
-    }
-  }
-  return crc;
-}
-
-function encodeCrockfordExact35(bytes: Uint8Array): string {
-  let out = '';
-  let buffer = 0;
-  let bits = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    buffer = (buffer << 8) | (bytes[i] ?? 0);
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      out += CROCKFORD[(buffer >>> bits) & 31] ?? '0';
-    }
-  }
-  return out;
-}
-
-/** Splits any arbitrary 32-byte WOTS+ masterSeed into 3 CS23-1/2/3- compatible 2-of-3 shares. */
+/** Splits any arbitrary non-zero 32-byte WOTS+ masterSeed into 3 CS23-1/2/3- compatible 2-of-3 shares. */
 export function splitWotsMasterSeedToShares(
   masterSeedHex: Hex | string,
   extraEntropy?: string,
 ): [string, string, string] {
-  const secret = bytes32ToUint8(normalizeBytes32Hex(masterSeedHex, 'masterSeed'));
-  const coeff = mixSeedWithEntropy(new Uint8Array(randomBytes(32)), extraEntropy);
-  const shares: string[] = [];
-  try {
-    for (const x of [1, 2, 3] as const) {
-      const payload = new Uint8Array(35);
-      payload[0] = (1 << 4) | x;
-      for (let i = 0; i < 32; i++) {
-        payload[1 + i] = (secret[i] ?? 0) ^ gfMul256(coeff[i] ?? 0, x);
-      }
-      const crc = crc16Ccitt(payload, 33);
-      payload[33] = (crc >> 8) & 0xff;
-      payload[34] = crc & 0xff;
-      const body = encodeCrockfordExact35(payload);
-      const groups = body.match(/.{1,4}/g) ?? [body];
-      shares.push(`CS23-${x}-${groups.join('-')}`);
-      payload.fill(0);
-    }
-    return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? ''];
-  } finally {
-    secret.fill(0);
-    coeff.fill(0);
-  }
+  return splitSecretBytes32ToShares2of3(
+    normalizeBytes32Hex(masterSeedHex, 'masterSeed'),
+    undefined,
+    extraEntropy,
+  );
 }
 
-/** Rebuilds any 32-byte WOTS+ masterSeed from at least 2 distinct CS23-1/2/3-... shares. */
-export function combineSharesToWotsMasterSeed(sharesInput: readonly string[]): Hex {
-  const parsed: Array<{ index: 1 | 2 | 3; data: Uint8Array }> = [];
-  const seen = new Set<number>();
-  for (const raw of sharesInput) {
-    const p = parseRecoveryShare(raw);
-    if (!p) {
-      throw new Error('One of the CS23 backup shares failed checksum or format validation.');
-    }
-    if (seen.has(p.index)) {
-      p.data.fill(0);
-      continue;
-    }
-    seen.add(p.index);
-    parsed.push({ index: p.index, data: p.data });
-    if (parsed.length === 2) break;
-  }
-  if (parsed.length < 2) {
-    for (const p of parsed) p.data.fill(0);
-    throw new Error('At least 2 distinct valid CS23 backup shares are required.');
-  }
-  const s1 = parsed[0]!;
-  const s2 = parsed[1]!;
-  const out = new Uint8Array(32);
-  try {
-    const inv = gfInv256(s1.index ^ s2.index);
-    const w1 = gfMul256(s2.index, inv);
-    const w2 = gfMul256(s1.index, inv);
-    for (let i = 0; i < 32; i++) {
-      out[i] = gfMul256(s1.data[i] ?? 0, w1) ^ gfMul256(s2.data[i] ?? 0, w2);
-    }
-    return uint8ToBytes32(out);
-  } finally {
-    out.fill(0);
-    s1.data.fill(0);
-    s2.data.fill(0);
-  }
+/** Splits any arbitrary non-zero 32-byte WOTS+ masterSeed into 5 CS35-1..5- compatible 3-of-5 shares. */
+export function splitWotsMasterSeedToShares3of5(
+  masterSeedHex: Hex | string,
+  extraEntropy?: string,
+  randomCoeffs64?: Uint8Array,
+): [string, string, string, string, string] {
+  return splitSecretBytes32ToShares3of5(
+    normalizeBytes32Hex(masterSeedHex, 'masterSeed'),
+    randomCoeffs64,
+    extraEntropy,
+  );
+}
+
+/** Rebuilds any 32-byte WOTS+ masterSeed from valid CS23 (2-of-3) or CS35 (3-of-5) shares. */
+export function combineSharesToWotsMasterSeed(sharesInput: readonly string[] | string): Hex {
+  return combineSharesToBytes32(sharesInput);
 }

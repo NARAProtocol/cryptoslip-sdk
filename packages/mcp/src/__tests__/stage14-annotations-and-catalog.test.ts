@@ -66,7 +66,7 @@ describe('Stage 1.4 MCP annotations, docs Green-Zone hygiene, catalogs & SHA-pin
         operatorPrivateKey: deriveKey('stage14-mcp-op'),
       },
     });
-    const client = new Client({ name: 'stage14-verifier', version: '1.1.0' });
+    const client = new Client({ name: 'stage14-verifier', version: '1.2.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
@@ -161,10 +161,10 @@ describe('Stage 1.4 MCP annotations, docs Green-Zone hygiene, catalogs & SHA-pin
         environmentVariables: Array<{ name: string; description: string; isSecret?: boolean }>;
       }>;
     };
-    expect(serverJson.version).toBe('1.1.0');
+    expect(serverJson.version).toBe('1.2.0');
     expect(findGreenZoneViolations(serverJson.description)).toEqual([]);
     const mcpEntry = serverJson.packages.find((p) => p.identifier === '@cryptoslip/mcp');
-    expect(mcpEntry?.version).toBe('1.1.0');
+    expect(mcpEntry?.version).toBe('1.2.0');
     const envVars = mcpEntry?.environmentVariables ?? [];
     const envNames = envVars.map((e) => e.name);
     expect(envNames).toContain('CRYPTOSLIP_BENEFICIARY_ADDRESS');

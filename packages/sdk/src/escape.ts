@@ -52,7 +52,8 @@ import {
 const SECP256K1_ORDER =
   0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-const SHARE_VERSION = 1;
+const SHARE_VERSION_2OF3 = 1;
+const SHARE_VERSION_3OF5 = 2;
 const SHARE_PAYLOAD_BYTES = 35;
 const SHARE_BODY_CHARS = 56;
 const MIN_L1_DEADLINE_WINDOW_SECONDS = 86_400n;
@@ -81,9 +82,14 @@ export type EscapeExecutionMode =
   | 'l1-force'
   | 'refund';
 
+export type RecoveryShareScheme = 'CS23' | 'CS35';
+
 export interface ParsedRecoveryShare {
-  version: number;
-  index: 1 | 2 | 3;
+  scheme: RecoveryShareScheme;
+  version: 1 | 2;
+  threshold: 2 | 3;
+  total: 3 | 5;
+  index: 1 | 2 | 3 | 4 | 5;
   data: Uint8Array;
   normalized: string;
 }
@@ -267,6 +273,25 @@ function normalizeValidPrivateKey(raw: string): Hex {
   return `0x${clean}` as Hex;
 }
 
+function parseArbitraryBytes32Hex(rawHex: string): Uint8Array {
+  const clean = (rawHex || '').trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(clean)) {
+    throw new Error('Expected a valid 32-byte hexadecimal secret.');
+  }
+  const out = new Uint8Array(32);
+  let nonZero = false;
+  for (let i = 0; i < 32; i++) {
+    const b = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    if (b !== 0) nonZero = true;
+    out[i] = b;
+  }
+  if (!nonZero) {
+    out.fill(0);
+    throw new Error('Secret seed cannot be all zeros.');
+  }
+  return out;
+}
+
 function bytesToPrefixedHex(bytes: Uint8Array): Hex {
   let hex = '0x';
   for (let i = 0; i < bytes.length; i++) {
@@ -275,13 +300,81 @@ function bytesToPrefixedHex(bytes: Uint8Array): Hex {
   return hex as Hex;
 }
 
-function formatShareToken(index: 1 | 2 | 3, bodyChars: string): string {
+function formatShareToken(
+  scheme: RecoveryShareScheme,
+  index: 1 | 2 | 3 | 4 | 5,
+  bodyChars: string,
+): string {
   const groups = bodyChars.match(/.{1,4}/g) || [bodyChars];
-  return `CS23-${index}-${groups.join('-')}`;
+  return `${scheme}-${index}-${groups.join('-')}`;
+}
+
+function splitSecretBytesInternal(
+  secret: Uint8Array,
+  scheme: RecoveryShareScheme,
+  randomCoeffs?: Uint8Array,
+  extraEntropy?: string,
+): string[] {
+  const is3of5 = scheme === 'CS35';
+  const version = is3of5 ? SHARE_VERSION_3OF5 : SHARE_VERSION_2OF3;
+  const total = is3of5 ? 5 : 3;
+  const coeffBytes = is3of5 ? 64 : 32;
+  const coeffs = new Uint8Array(coeffBytes);
+  try {
+    if (randomCoeffs) {
+      if (randomCoeffs.length !== coeffBytes) {
+        throw new Error(`Backup split (${scheme}) requires ${coeffBytes} random bytes.`);
+      }
+      coeffs.set(randomCoeffs);
+    } else {
+      const c1 = getRandomEntropyBytes(extraEntropy ? `${extraEntropy}:c1` : undefined);
+      coeffs.set(c1, 0);
+      c1.fill(0);
+      if (is3of5) {
+        const c2 = getRandomEntropyBytes(extraEntropy ? `${extraEntropy}:c2` : undefined);
+        coeffs.set(c2, 32);
+        c2.fill(0);
+      }
+    }
+
+    const c1View = coeffs.subarray(0, 32);
+    const c2View = is3of5 ? coeffs.subarray(32, 64) : null;
+    const shares: string[] = [];
+    for (let x = 1; x <= total; x++) {
+      const x2 = is3of5 ? gfMul(x, x) : 0;
+      const payload = new Uint8Array(SHARE_PAYLOAD_BYTES);
+      try {
+        payload[0] = (version << 4) | x;
+        for (let i = 0; i < 32; i++) {
+          let val = (secret[i] ?? 0) ^ gfMul(c1View[i] ?? 0, x);
+          if (c2View) {
+            val ^= gfMul(c2View[i] ?? 0, x2);
+          }
+          payload[1 + i] = val;
+        }
+        const crc = crc16Ccitt(payload, 33);
+        payload[33] = (crc >> 8) & 0xff;
+        payload[34] = crc & 0xff;
+        shares.push(
+          formatShareToken(
+            scheme,
+            x as 1 | 2 | 3 | 4 | 5,
+            encodeCrockfordExact(payload),
+          ),
+        );
+      } finally {
+        payload.fill(0);
+      }
+    }
+    return shares;
+  } finally {
+    secret.fill(0);
+    coeffs.fill(0);
+  }
 }
 
 /**
- * Splits a 32-byte key into 3 threshold shares (`CS23-1-...`, `CS23-2-...`, `CS23-3-...`) over GF(256).
+ * Splits a 32-byte secp256k1 key into 3 threshold shares (`CS23-1-...`, `CS23-2-...`, `CS23-3-...`) over GF(256).
  * Byte-for-byte compatible with `client/src/lib/recoverySplit.ts`.
  */
 export function splitRecoveryKey2of3(
@@ -290,54 +383,75 @@ export function splitRecoveryKey2of3(
   extraEntropy?: string,
 ): [string, string, string] {
   const secret = parseHexKeyToBytes(privateKeyHex);
-  const coeff = new Uint8Array(32);
-  try {
-    if (randomCoeff) {
-      if (randomCoeff.length !== 32) {
-        throw new Error('Backup split requires 32 random bytes.');
-      }
-      coeff.set(randomCoeff);
-    } else {
-      const mixed = getRandomEntropyBytes(extraEntropy);
-      coeff.set(mixed);
-      mixed.fill(0);
-    }
+  const shares = splitSecretBytesInternal(secret, 'CS23', randomCoeff, extraEntropy);
+  return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? ''];
+}
 
-    const shares: string[] = [];
-    for (const x of [1, 2, 3] as const) {
-      const payload = new Uint8Array(SHARE_PAYLOAD_BYTES);
-      try {
-        payload[0] = (SHARE_VERSION << 4) | x;
-        for (let i = 0; i < 32; i++) {
-          payload[1 + i] = (secret[i] ?? 0) ^ gfMul(coeff[i] ?? 0, x);
-        }
-        const crc = crc16Ccitt(payload, 33);
-        payload[33] = (crc >> 8) & 0xff;
-        payload[34] = crc & 0xff;
-        shares.push(formatShareToken(x, encodeCrockfordExact(payload)));
-      } finally {
-        payload.fill(0);
-      }
-    }
-    return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? ''];
-  } finally {
-    secret.fill(0);
-    coeff.fill(0);
-  }
+/**
+ * Splits a 32-byte secp256k1 key into 5 threshold `3-of-5` shares (`CS35-1-...` .. `CS35-5-...`) over GF(256).
+ */
+export function splitRecoveryKey3of5(
+  privateKeyHex: string,
+  randomCoeffs64?: Uint8Array,
+  extraEntropy?: string,
+): [string, string, string, string, string] {
+  const secret = parseHexKeyToBytes(privateKeyHex);
+  const shares = splitSecretBytesInternal(secret, 'CS35', randomCoeffs64, extraEntropy);
+  return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? '', shares[3] ?? '', shares[4] ?? ''];
+}
+
+/**
+ * Splits any arbitrary non-zero 32-byte secret (e.g. cold-reserve / WOTS+ master seed) into `CS23` shares.
+ */
+export function splitSecretBytes32ToShares2of3(
+  seedHex: string,
+  randomCoeff32?: Uint8Array,
+  extraEntropy?: string,
+): [string, string, string] {
+  const secret = parseArbitraryBytes32Hex(seedHex);
+  const shares = splitSecretBytesInternal(secret, 'CS23', randomCoeff32, extraEntropy);
+  return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? ''];
+}
+
+/**
+ * Splits any arbitrary non-zero 32-byte secret (e.g. cold-reserve / WOTS+ master seed) into `CS35` shares.
+ */
+export function splitSecretBytes32ToShares3of5(
+  seedHex: string,
+  randomCoeffs64?: Uint8Array,
+  extraEntropy?: string,
+): [string, string, string, string, string] {
+  const secret = parseArbitraryBytes32Hex(seedHex);
+  const shares = splitSecretBytesInternal(secret, 'CS35', randomCoeffs64, extraEntropy);
+  return [shares[0] ?? '', shares[1] ?? '', shares[2] ?? '', shares[3] ?? '', shares[4] ?? ''];
+}
+
+export function splitSecretBytes32ToShares(
+  seedHex: string,
+  scheme: RecoveryShareScheme = 'CS23',
+  extraEntropy?: string,
+  randomCoeffs?: Uint8Array,
+): string[] {
+  const secret = parseArbitraryBytes32Hex(seedHex);
+  return splitSecretBytesInternal(secret, scheme, randomCoeffs, extraEntropy);
 }
 
 export function parseRecoveryShare(raw: string): ParsedRecoveryShare | null {
   const upper = normalizeShareBody(raw);
-  const m = /^CS23([123])([0-9A-HJ-KM-NP-TV-Z]+)$/.exec(upper);
+  const m = /^(CS23|CS35)([1-5])([0-9A-HJ-KM-NP-TV-Z]+)$/.exec(upper);
   if (!m) return null;
-  const declaredIdx = Number(m[1]) as 1 | 2 | 3;
-  const body = m[2] ?? '';
+  const scheme = m[1] as RecoveryShareScheme;
+  const declaredIdx = Number(m[2]) as 1 | 2 | 3 | 4 | 5;
+  const maxIndex = scheme === 'CS35' ? 5 : 3;
+  if (declaredIdx < 1 || declaredIdx > maxIndex) return null;
+  const expectedVersion = scheme === 'CS35' ? SHARE_VERSION_3OF5 : SHARE_VERSION_2OF3;
+  const body = m[3] ?? '';
   if (body.length !== SHARE_BODY_CHARS) return null;
   const payload = decodeCrockfordExact(body, SHARE_PAYLOAD_BYTES);
   if (!payload) return null;
   const version = ((payload[0] ?? 0) >> 4) & 0x0f;
   const encodedIdx = (payload[0] ?? 0) & 0x0f;
-  if (version !== SHARE_VERSION || encodedIdx !== declaredIdx) {
+  if (version !== expectedVersion || encodedIdx !== declaredIdx) {
     payload.fill(0);
     return null;
   }
@@ -350,69 +464,167 @@ export function parseRecoveryShare(raw: string): ParsedRecoveryShare | null {
   const data = payload.slice(1, 33);
   payload.fill(0);
   return {
-    version,
+    scheme,
+    version: version as 1 | 2,
+    threshold: scheme === 'CS35' ? 3 : 2,
+    total: scheme === 'CS35' ? 5 : 3,
     index: declaredIdx,
     data,
-    normalized: formatShareToken(declaredIdx, body),
+    normalized: formatShareToken(scheme, declaredIdx, body),
   };
 }
 
 export function extractRecoveryShares(text: string): string[] {
   const raw = (text || '').trim();
   if (!raw) return [];
-  const re = /CS23[\s-]*([123])[\s-]*((?:[0-9A-Za-z][\s-]*){56})/gi;
+  const re = /(CS23|CS35)[\s-]*([1-5])[\s-]*((?:[0-9A-Za-z][\s-]*){56})/gi;
   const tokens: string[] = [];
   let match: RegExpExecArray | null;
   while ((match = re.exec(raw)) !== null) {
-    const body = normalizeShareBody(`${match[1] ?? ''}${match[2] ?? ''}`);
-    if (/^[123][0-9A-HJ-KM-NP-TV-Z]{56}$/.test(body)) {
-      tokens.push(`CS23-${body[0]}-${body.slice(1)}`);
+    const scheme = (match[1] ?? '').toUpperCase();
+    const maxDigit = scheme === 'CS35' ? 5 : 3;
+    const body = normalizeShareBody(`${match[2] ?? ''}${match[3] ?? ''}`);
+    const idx = Number(body[0] ?? '0');
+    if (idx >= 1 && idx <= maxDigit && /^[1-5][0-9A-HJ-KM-NP-TV-Z]{56}$/.test(body)) {
+      tokens.push(`${scheme}-${body[0]}-${body.slice(1)}`);
     }
   }
   if (tokens.length > 0) return tokens;
   for (const line of raw.split(/[\r\n,;]+/)) {
     const clean = normalizeShareBody(line);
-    if (/^CS23[123][0-9A-HJ-KM-NP-TV-Z]{56}$/.test(clean)) {
-      tokens.push(`CS23-${clean[4]}-${clean.slice(5)}`);
+    const lm = /^(CS23|CS35)([1-5])([0-9A-HJ-KM-NP-TV-Z]{56})$/.exec(clean);
+    if (lm) {
+      const scheme = lm[1]!;
+      const idx = Number(lm[2]!);
+      if (idx >= 1 && idx <= (scheme === 'CS35' ? 5 : 3)) {
+        tokens.push(`${scheme}-${lm[2]}-${lm[3]}`);
+      }
     }
   }
   return tokens;
 }
 
-export function combineRecoveryShares(sharesInput: readonly string[]): Hex {
-  const parsed: ParsedRecoveryShare[] = [];
-  const seenIndices = new Set<number>();
-  const secret = new Uint8Array(32);
+function interpolateLagrangeAtZero(points: readonly ParsedRecoveryShare[]): Uint8Array {
+  const k = points.length;
+  const weights = new Uint8Array(k);
   try {
-    for (const raw of sharesInput) {
+    for (let j = 0; j < k; j++) {
+      let num = 1;
+      let den = 1;
+      const xj = points[j]!.index;
+      for (let m = 0; m < k; m++) {
+        if (m === j) continue;
+        const xm = points[m]!.index;
+        num = gfMul(num, xm);
+        den = gfMul(den, xm ^ xj);
+      }
+      weights[j] = gfMul(num, gfInv(den));
+    }
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      let acc = 0;
+      for (let j = 0; j < k; j++) {
+        acc ^= gfMul(points[j]!.data[i] ?? 0, weights[j] ?? 0);
+      }
+      out[i] = acc;
+    }
+    return out;
+  } finally {
+    weights.fill(0);
+  }
+}
+
+function bytesEqual32(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== 32 || b.length !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  return diff === 0;
+}
+
+/**
+ * Reconstructs an arbitrary 32-byte secret (ECDSA key or WOTS+ / cold-reserve seed) from
+ * `2-of-3` (`CS23`) or `3-of-5` (`CS35`) backup shares via GF(256) Lagrange interpolation.
+ * Enforces scheme homogeneity and cross-validates consistency when extra shares are supplied.
+ */
+export function combineSharesToBytes32(sharesInput: readonly string[] | string): Hex {
+  const tokens =
+    typeof sharesInput === 'string'
+      ? extractRecoveryShares(sharesInput)
+      : sharesInput.flatMap((entry) => {
+          const found = extractRecoveryShares(entry);
+          return found.length > 0 ? found : [entry];
+        });
+  const parsed: ParsedRecoveryShare[] = [];
+  const byIndex = new Map<number, ParsedRecoveryShare>();
+  const secret = new Uint8Array(32);
+  let activeScheme: RecoveryShareScheme | null = null;
+  let requiredThreshold = 2;
+
+  try {
+    for (const raw of tokens) {
       const p = parseRecoveryShare(raw);
       if (!p) {
-        throw new Error('One of the CS23 backup shares failed checksum or format validation.');
+        throw new Error('One of the backup shares failed checksum or format validation.');
       }
-      if (seenIndices.has(p.index)) {
+      if (!activeScheme) {
+        activeScheme = p.scheme;
+        requiredThreshold = p.threshold;
+      } else if (p.scheme !== activeScheme) {
         p.data.fill(0);
+        throw new Error('Cannot mix 2-of-3 (CS23) and 3-of-5 (CS35) backup parts.');
+      }
+      const existing = byIndex.get(p.index);
+      if (existing) {
+        const same = bytesEqual32(existing.data, p.data);
+        p.data.fill(0);
+        if (!same) {
+          throw new Error(`Conflicting duplicate backup part #${p.index} detected.`);
+        }
         continue;
       }
-      seenIndices.add(p.index);
+      byIndex.set(p.index, p);
       parsed.push(p);
-      if (parsed.length === 2) break;
     }
-    if (parsed.length < 2) {
-      throw new Error('At least 2 distinct valid CS23 backup shares are required.');
+
+    if (!activeScheme || parsed.length < requiredThreshold) {
+      const need = activeScheme === 'CS35' ? 3 : 2;
+      throw new Error(`At least ${need} distinct valid ${activeScheme ?? 'backup'} parts are required.`);
     }
-    const s1 = parsed[0]!;
-    const s2 = parsed[1]!;
-    const invDenom = gfInv(s1.index ^ s2.index);
-    const w1 = gfMul(s2.index, invDenom);
-    const w2 = gfMul(s1.index, invDenom);
+
+    const baseSecret = interpolateLagrangeAtZero(parsed.slice(0, requiredThreshold));
+    secret.set(baseSecret);
+    baseSecret.fill(0);
+
+    // Cross-validate any extra shares (> threshold) so mismatched cards from another wallet are caught immediately.
+    for (let r = requiredThreshold; r < parsed.length; r++) {
+      const candidate = interpolateLagrangeAtZero([...parsed.slice(0, requiredThreshold - 1), parsed[r]!]);
+      const match = bytesEqual32(secret, candidate);
+      candidate.fill(0);
+      if (!match) {
+        throw new Error('Backup parts do not belong to the same recovery secret.');
+      }
+    }
+
+    let nonZero = false;
     for (let i = 0; i < 32; i++) {
-      secret[i] = gfMul(s1.data[i] ?? 0, w1) ^ gfMul(s2.data[i] ?? 0, w2);
+      if ((secret[i] ?? 0) !== 0) {
+        nonZero = true;
+        break;
+      }
     }
-    return normalizeValidPrivateKey(bytesToPrefixedHex(secret));
+    if (!nonZero) {
+      throw new Error('Reconstructed backup secret cannot be all zeros.');
+    }
+    return bytesToPrefixedHex(secret);
   } finally {
     secret.fill(0);
     for (const item of parsed) item.data.fill(0);
   }
+}
+
+export function combineRecoveryShares(sharesInput: readonly string[] | string): Hex {
+  const hex = combineSharesToBytes32(sharesInput);
+  return normalizeValidPrivateKey(hex);
 }
 
 export interface ResolveEscapeKeyInput {

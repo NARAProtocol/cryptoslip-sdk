@@ -381,7 +381,7 @@ describe('Stage 3.B MCP: CRYPTOSLIP_PARTNER_SLIP auto-bind, claim bounties lifec
       },
     });
 
-    const client = new Client({ name: 's3b-mcp-test', version: '1.1.0' });
+    const client = new Client({ name: 's3b-mcp-test', version: '1.2.0' });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(st), client.connect(ct)]);
 
