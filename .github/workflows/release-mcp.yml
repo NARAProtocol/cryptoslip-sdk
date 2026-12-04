@@ -87,8 +87,8 @@ jobs:
           EOF
             rm -rf packages/mcp/node_modules packages/mcp/package-lock.json
             ISO_DIR=$(mktemp -d)
-            cp packages/mcp/package.json "$ISO_DIR/package.json"
-            (cd "$ISO_DIR" && npm install --omit=dev --no-package-lock --ignore-scripts --no-audit --no-fund)
+            node --input-type=commonjs -e "const fs=require('fs'),p=JSON.parse(fs.readFileSync('packages/mcp/package.json','utf8'));delete p.devDependencies;fs.writeFileSync(process.argv[1]+'/package.json',JSON.stringify(p,null,2)+'\n');" "$ISO_DIR"
+            (cd "$ISO_DIR" && npm install --omit=dev --omit=peer --no-package-lock --ignore-scripts --no-audit --no-fund)
             mv "$ISO_DIR/node_modules" packages/mcp/node_modules
             rm -rf "$ISO_DIR"
           fi
