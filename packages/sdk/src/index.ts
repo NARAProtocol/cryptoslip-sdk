@@ -14,3 +14,4 @@ export * from './recovery.js';
 export * from './escape.js';
 export * from './compactPacket.js';
 export * from './pq.js';
+export * from './airgapQr.js';

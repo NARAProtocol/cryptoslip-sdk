@@ -14,10 +14,10 @@ Instead of handing an LLM standing authority over a master private key, hand it 
 
 ## Quick Start
 
-Install or invoke the exact Sigstore-verified version (`1.1.0`):
+Install or invoke the exact Sigstore-verified version (`1.2.0`):
 
 ```bash
-CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.1.0
+CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.2.0
 ```
 
 ### Claude Desktop / Claude Code / Cursor Configuration
@@ -27,7 +27,7 @@ CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.1.0
   "mcpServers": {
     "cryptoslip": {
       "command": "npx",
-      "args": ["@cryptoslip/mcp@1.1.0"],
+      "args": ["@cryptoslip/mcp@1.2.0"],
       "env": {
         "CRYPTOSLIP_URL": "<YOUR_SLIP_URL>",
         "CRYPTOSLIP_MAX_PER_CALL_USD": "0.50",

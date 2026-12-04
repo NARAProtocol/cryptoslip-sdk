@@ -32,12 +32,12 @@ jobs:
             npm install -g npm@11.5.2 --ignore-scripts --no-audit --no-fund
           fi
           npm --version
-      - name: Attempt OIDC publish of @cryptoslip/sdk@1.1.0 (if Trusted Publisher enabled)
+      - name: Attempt OIDC publish of @cryptoslip/sdk@1.2.0 (if Trusted Publisher enabled)
         id: publish_sdk
         continue-on-error: true
         working-directory: packages/sdk
         run: npm publish --provenance --access public
-      - name: Prepare publishable @cryptoslip/mcp@1.1.0 manifest (use @cryptoslip/sdk@1.1.0 or vendor SDK dist)
+      - name: Prepare publishable @cryptoslip/mcp@1.2.0 manifest (use @cryptoslip/sdk@1.2.0 or vendor SDK dist)
         env:
           SDK_PUBLISH_OUTCOME: ${{ steps.publish_sdk.outcome }}
         run: |
@@ -86,7 +86,11 @@ jobs:
           fs.writeFileSync('packages/mcp/package.json', JSON.stringify(mcpPkg, null, 2) + '\n');
           EOF
             rm -rf packages/mcp/node_modules packages/mcp/package-lock.json
-            (cd packages/mcp && npm install --workspaces=false --no-package-lock --ignore-scripts --no-audit --no-fund)
+            ISO_DIR=$(mktemp -d)
+            cp packages/mcp/package.json "$ISO_DIR/package.json"
+            (cd "$ISO_DIR" && npm install --omit=dev --no-package-lock --ignore-scripts --no-audit --no-fund)
+            mv "$ISO_DIR/node_modules" packages/mcp/node_modules
+            rm -rf "$ISO_DIR"
           fi
       - name: Smoke-test compiled @cryptoslip/mcp CLI entrypoint & annotations before publish
         run: |
@@ -109,7 +113,7 @@ jobs:
               process.exit(0);
             }
           });
-          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '1.1.0' } } }) + '\n');
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '1.2.0' } } }) + '\n');
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
           setTimeout(() => {

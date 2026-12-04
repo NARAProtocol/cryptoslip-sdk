@@ -1,4 +1,4 @@
-# CryptoSLIP TypeScript SDK (`@cryptoslip/sdk@1.1.0`) & PocketSlip MCP (`@cryptoslip/mcp@1.1.0`)
+# CryptoSLIP TypeScript SDK (`@cryptoslip/sdk@1.2.0`) & PocketSlip MCP (`@cryptoslip/mcp@1.2.0`)
 
 [![CI](https://github.com/NARAProtocol/cryptoslip-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/NARAProtocol/cryptoslip-sdk/actions/workflows/ci.yml)
 [![npm @cryptoslip/sdk](https://img.shields.io/npm/v/@cryptoslip/sdk?label=%40cryptoslip%2Fsdk)](https://www.npmjs.com/package/@cryptoslip/sdk)
@@ -15,8 +15,8 @@ Official **Zero-DOM TypeScript SDK (`@cryptoslip/sdk`)** and **Bounded Agent MCP
 
 | Package | Path | Description |
 | :--- | :--- | :--- |
-| **`@cryptoslip/sdk`** | [`packages/sdk`](./packages/sdk) | 13 tree-shakeable zero-DOM subpaths (`Node >= 22`, Cloudflare Workers, Deno, Bun, Browsers): 1-tx `Multicall3` batch payouts (`1..500` items), zero-key `withCryptoSlip()` HTTP `402` Hono/Fetch/Express middleware + `verifyPartnerWebhookSignature()`, `0%` 1st `Keep in Slips` (`1:1` non-commingled slip privacy + `130B` operator referral consent), `deriveLinkPassphraseKeptKey()` KDF parity, sub-200ms `Multicall3` deterministic lineage scanner (`@cryptoslip/sdk/recovery`), Circle `TokenPaymasterV08` `USDC` network fee UserOps, VOPRF encrypted voice notes, verifiable EIP-712 receipts, and multi-process `BoundedAgentPolicy` spend firewall. |
-| **`@cryptoslip/mcp`** | [`packages/mcp`](./packages/mcp) | `PocketSlip` Model Context Protocol (`stdio`) server (`@cryptoslip/mcp@1.1.0`, Sigstore OIDC provenance) & OpenClaw skill ([`skills/cryptoslip/SKILL.md`](./skills/cryptoslip/SKILL.md)). Exposes 10 annotated tools (`[Read-only]` vs `[Writes on-chain]`), `<1s` boot `Keep` rotation + `130B` operator/partner referral binding, local-secret claim bounties (`?slipId=`), `0%` referral compounding, multi-process rolling 24h `policySpends` persistence, `CRYPTOSLIP_BENEFICIARY_ADDRESS` cold-destination pinning, best-effort `>= 8` slip consolidation (opt-out via `CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE=1`), Windows NTFS ACL + POSIX `0600` key protection, and stateless container recovery via `CRYPTOSLIP_OPERATOR_KEY`. |
+| **`@cryptoslip/sdk`** | [`packages/sdk`](./packages/sdk) | Tree-shakeable zero-DOM subpaths (`Node >= 22`, Cloudflare Workers, Deno, Bun, Browsers): two-phone air-gap QR bridge (`CSREQ1`/`CSRES1`/`CSRES1P`/`CSWATCH1` + `BigInt` LEB128 + WOTS+), printable `2-of-3` (`CS23`) & `3-of-5` (`CS35`) Shamir backup splits, `Multicall3` batch payouts (`1..500` items), zero-key `withCryptoSlip()` HTTP `402` middleware + `verifyPartnerWebhookSignature()`, `0%` `Keep in Slips`, `deriveLinkPassphraseKeptKey()` KDF parity, `@cryptoslip/sdk/recovery`, Circle `TokenPaymasterV08` `USDC` UserOps, VOPRF voice notes, EIP-712 receipts, and `BoundedAgentPolicy`. |
+| **`@cryptoslip/mcp`** | [`packages/mcp`](./packages/mcp) | `PocketSlip` Model Context Protocol (`stdio`) server (`@cryptoslip/mcp@1.2.0`, Sigstore OIDC provenance) & OpenClaw skill ([`skills/cryptoslip/SKILL.md`](./skills/cryptoslip/SKILL.md)). Exposes 10 annotated tools (`[Read-only]` vs `[Writes on-chain]`), `<1s` boot `Keep` rotation + `130B` operator/partner referral binding, local-secret claim bounties (`?slipId=`), `0%` referral compounding, multi-process rolling 24h `policySpends` persistence, `CRYPTOSLIP_BENEFICIARY_ADDRESS` cold-destination pinning, best-effort `>= 8` slip consolidation (opt-out via `CRYPTOSLIP_DISABLE_AUTO_CONSOLIDATE=1`), Windows NTFS ACL + POSIX `0600` key protection, and stateless container recovery via `CRYPTOSLIP_OPERATOR_KEY`. |
 
 ---
 
@@ -27,7 +27,7 @@ Official **Zero-DOM TypeScript SDK (`@cryptoslip/sdk`)** and **Bounded Agent MCP
 npm install @cryptoslip/sdk viem
 
 # Run the pinned, Sigstore-verified PocketSlip MCP server
-CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.1.0
+CRYPTOSLIP_URL="<YOUR_SLIP_URL>" npx @cryptoslip/mcp@1.2.0
 ```
 
 ---

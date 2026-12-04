@@ -28,7 +28,7 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: 'npx',
-      args: ['-y', '@cryptoslip/mcp@1.1.0'],
+      args: ['-y', '@cryptoslip/mcp@1.2.0'],
       env: {
         ...(config.cryptoslipUrl ? { CRYPTOSLIP_URL: config.cryptoslipUrl } : {}),
         ...(config.beneficiaryAddress ? { CRYPTOSLIP_BENEFICIARY_ADDRESS: config.beneficiaryAddress } : {}),

@@ -3,7 +3,7 @@
   "name": "io.github.NARAProtocol/cryptoslip",
   "title": "CryptoSLIP PocketSlip MCP",
   "description": "Non-custodial Base (8453) PocketSlip settlement server, Multicall3 batch payouts & HTTP 402 MCP for AI agents.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "websiteUrl": "https://slip.naraprotocol.io",
   "repository": {
     "url": "https://github.com/NARAProtocol/cryptoslip-sdk",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cryptoslip/mcp",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "transport": {
         "type": "stdio"
       },
